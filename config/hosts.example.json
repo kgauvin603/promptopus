@@ -1,0 +1,24 @@
+{
+  "hosts": [
+    {
+      "id": "mock-local",
+      "label": "Mock Local Session",
+      "sshAlias": "mock",
+      "defaultCwd": "/tmp",
+      "allowedCwds": ["/tmp"],
+      "codexCommand": "codex",
+      "enabled": true,
+      "adapter": "mock"
+    },
+    {
+      "id": "devbox",
+      "label": "Example SSH Dev Box",
+      "sshAlias": "devbox",
+      "defaultCwd": "/home/you/projects/example",
+      "allowedCwds": ["/home/you/projects"],
+      "codexCommand": "codex",
+      "enabled": false,
+      "adapter": "ssh-tmux-codex"
+    }
+  ]
+}

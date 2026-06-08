@@ -1,0 +1,29 @@
+{
+  "name": "codex-mux",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-only privileged web console for multiplexed SSH/tmux Codex CLI sessions.",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "init:local": "node scripts/init-local.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "dev": "npm run build -w @codex-mux/shared && concurrently -n shared,server,web -c auto \"npm run build:watch -w @codex-mux/shared\" \"npm run dev -w @codex-mux/server\" \"npm run dev -w @codex-mux/web\"",
+    "build": "npm run build -w @codex-mux/shared && npm run build -w @codex-mux/server && npm run build -w @codex-mux/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "clean": "find . -name dist -type d -prune -exec rm -rf {} +"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=20.11.0",
+    "npm": ">=10.0.0"
+  }
+}

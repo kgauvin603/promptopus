@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import type { IncomingMessage } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { OwnerTokenAuth } from "../src/auth/ownerToken.js";
+import { assertAllowedBindHost } from "../src/config/env.js";
+import { AuditLog } from "../src/db/auditLog.js";
+import { SessionStore } from "../src/db/sessionStore.js";
+import { authorizeUpgrade, isAllowedBrowserOrigin, type TerminalSocketOptions } from "../src/ws/terminalSocket.js";
+
+test("websocket auth accepts encoded owner token subprotocol without putting token in the URL", () => {
+  const token = "test-owner-token-1234567890";
+  const auth = new OwnerTokenAuth(token);
+  const request = fakeUpgrade({
+    origin: "http://127.0.0.1:5173",
+    "sec-websocket-protocol": `codex-mux, ${ownerTokenSubprotocol(token)}`
+  });
+
+  assert.equal(auth.isAuthorizedUpgrade(request, null), true);
+  assert.equal(auth.isAuthorizedUpgrade(fakeUpgrade({ "sec-websocket-protocol": ownerTokenSubprotocol("wrong-token") }), null), false);
+});
+
+test("websocket upgrade requires both an allowed browser origin and valid owner token", () => {
+  const token = "test-owner-token-1234567890";
+  const auth = new OwnerTokenAuth(token);
+  const options: TerminalSocketOptions = {
+    auth,
+    sessionManager: {} as TerminalSocketOptions["sessionManager"],
+    publicOrigin: "http://127.0.0.1:5173",
+    maxInputBytes: 16_384
+  };
+
+  assert.equal(authorizeUpgrade(options, fakeUpgrade({
+    origin: "https://example.invalid",
+    "sec-websocket-protocol": ownerTokenSubprotocol(token)
+  })), false);
+  assert.equal(authorizeUpgrade(options, fakeUpgrade({
+    origin: "http://127.0.0.1:5173",
+    "sec-websocket-protocol": ownerTokenSubprotocol("wrong-token")
+  })), false);
+  assert.equal(authorizeUpgrade(options, fakeUpgrade({
+    origin: "http://127.0.0.1:5173",
+    "sec-websocket-protocol": ownerTokenSubprotocol(token)
+  })), true);
+
+  assert.equal(isAllowedBrowserOrigin("http://localhost:5174", "http://127.0.0.1:5173"), true);
+  assert.equal(isAllowedBrowserOrigin("https://example.invalid", "http://127.0.0.1:5173"), false);
+});
+
+test("non-loopback backend bind requires an explicit operator override", () => {
+  assert.doesNotThrow(() => assertAllowedBindHost("127.0.0.1", false));
+  assert.doesNotThrow(() => assertAllowedBindHost("localhost", false));
+  assert.doesNotThrow(() => assertAllowedBindHost("::1", false));
+  assert.throws(() => assertAllowedBindHost("0.0.0.0", false), /Refusing to bind/);
+  assert.doesNotThrow(() => assertAllowedBindHost("0.0.0.0", true));
+});
+
+test("audit log and sqlite state files are private to the local user", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-permissions-test-"));
+
+  try {
+    const store = new SessionStore("./.local/codex-mux.sqlite", repoRoot);
+    const auditLog = new AuditLog("./.local/audit/audit.jsonl", repoRoot, store);
+    auditLog.write({
+      type: "session.created",
+      actor: "test",
+      sessionId: "session-1",
+      hostId: "devbox",
+      cwd: "/home/you/projects/app"
+    });
+
+    assert.equal((await stat(path.join(repoRoot, ".local"))).mode & 0o777, 0o700);
+    assert.equal((await stat(path.join(repoRoot, ".local", "audit"))).mode & 0o777, 0o700);
+    assert.equal((await stat(path.join(repoRoot, ".local", "audit", "audit.jsonl"))).mode & 0o777, 0o600);
+    assert.equal((await stat(path.join(repoRoot, ".local", "codex-mux.sqlite"))).mode & 0o777, 0o600);
+
+    for (const suffix of ["-wal", "-shm"]) {
+      const filePath = path.join(repoRoot, ".local", `codex-mux.sqlite${suffix}`);
+      if (fs.existsSync(filePath)) assert.equal((await stat(filePath)).mode & 0o777, 0o600);
+    }
+
+    store.close();
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+function ownerTokenSubprotocol(token: string): string {
+  return `codex-mux-token.${Buffer.from(token, "utf8").toString("base64url")}`;
+}
+
+function fakeUpgrade(headers: IncomingMessage["headers"], url = "/ws/terminal"): IncomingMessage {
+  return { headers, url } as IncomingMessage;
+}
