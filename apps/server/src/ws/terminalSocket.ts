@@ -12,11 +12,13 @@ export interface TerminalSocketOptions {
   sessionManager: SessionManager;
   publicOrigin: string;
   maxInputBytes: number;
+  logger?: Pick<Console, "debug" | "warn">;
 }
 
 export function createTerminalSocketServer(options: TerminalSocketOptions): WebSocketServer {
   const maxPayload = Math.max(options.maxInputBytes + 8192, 64 * 1024);
   const wss = new WebSocketServer({ noServer: true, maxPayload });
+  const logger = options.logger ?? console;
 
   wss.on("connection", (ws) => {
     const attached = new Set<string>();
@@ -54,6 +56,9 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
             break;
           case "resize":
             options.sessionManager.resize(message.sessionId, message.size);
+            break;
+          case "invalidResize":
+            logger.debug(`Ignoring invalid terminal resize for session ${message.sessionId}: ${message.reason}`);
             break;
           case "detachSession":
             {
@@ -120,7 +125,15 @@ interface ClientMessageLimits {
   maxInputBytes: number;
 }
 
-export function parseClientMessage(raw: RawData | string, limits: ClientMessageLimits): ClientToServerMessage {
+export interface InvalidResizeMessage {
+  type: "invalidResize";
+  sessionId: string;
+  reason: string;
+}
+
+export type ParsedClientMessage = ClientToServerMessage | InvalidResizeMessage;
+
+export function parseClientMessage(raw: RawData | string, limits: ClientMessageLimits): ParsedClientMessage {
   const rawText = rawToString(raw);
   const parsed = JSON.parse(rawText) as Partial<ClientToServerMessage>;
   if (!parsed || typeof parsed !== "object" || typeof parsed.type !== "string") {
@@ -149,7 +162,13 @@ export function parseClientMessage(raw: RawData | string, limits: ClientMessageL
       return parsed as ClientToServerMessage;
     case "resize":
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
-      if (!isTerminalSize(parsed.size)) throw new Error("valid terminal size is required");
+      if (!isTerminalSize(parsed.size)) {
+        return {
+          type: "invalidResize",
+          sessionId: parsed.sessionId,
+          reason: "valid terminal size is required"
+        };
+      }
       return parsed as ClientToServerMessage;
     case "detachSession":
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");

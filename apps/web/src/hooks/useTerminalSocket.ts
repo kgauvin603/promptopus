@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ClientToServerMessage, HostSummary, ServerToClientMessage, SessionSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import {
+  isTerminalSize,
+  type ClientToServerMessage,
+  type HostSummary,
+  type ServerToClientMessage,
+  type SessionSummary,
+  type TerminalSize
+} from "@codex-mux/shared/protocol";
 
 type OutputHandler = (data: string) => void;
 export type ConnectionState = "idle" | "connecting" | "connected" | "disconnected" | "error";
@@ -168,6 +175,7 @@ export function useTerminalSocket(token: string | null) {
               : session));
             break;
           case "error":
+            if (isTransientResizeValidationError(message)) break;
             setLastError(message.message);
             break;
           case "pong":
@@ -200,6 +208,11 @@ export function useTerminalSocket(token: string | null) {
   }, []);
 
   const createSession = useCallback((input: CreateSessionInput) => {
+    if (!isTerminalSize(input.size)) {
+      setLastError("Cannot start session: valid terminal size is required");
+      return;
+    }
+
     send({
       type: "createSession",
       requestId: crypto.randomUUID(),
@@ -211,6 +224,11 @@ export function useTerminalSocket(token: string | null) {
   }, [send]);
 
   const attachSession = useCallback((sessionId: string, size: TerminalSize) => {
+    if (!isTerminalSize(size)) {
+      setLastError("Cannot attach session: valid terminal size is required");
+      return;
+    }
+
     if (attachedSessionIds.current.has(sessionId)) {
       send({ type: "resize", sessionId, size });
       return;
@@ -236,6 +254,7 @@ export function useTerminalSocket(token: string | null) {
   }, [send]);
 
   const resize = useCallback((sessionId: string, size: TerminalSize) => {
+    if (!isTerminalSize(size)) return;
     send({ type: "resize", sessionId, size });
   }, [send]);
 
@@ -291,4 +310,8 @@ function terminalSocketUrl(token: string): string {
 
 function isActiveSocket(ws: WebSocket): boolean {
   return ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN;
+}
+
+function isTransientResizeValidationError(message: Extract<ServerToClientMessage, { type: "error" }>): boolean {
+  return message.code === "bad_request" && message.message === "valid terminal size is required";
 }

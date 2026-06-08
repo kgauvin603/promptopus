@@ -9,7 +9,7 @@ import { OwnerTokenAuth } from "../src/auth/ownerToken.js";
 import { assertAllowedBindHost } from "../src/config/env.js";
 import { AuditLog } from "../src/db/auditLog.js";
 import { SessionStore } from "../src/db/sessionStore.js";
-import { authorizeUpgrade, isAllowedBrowserOrigin, type TerminalSocketOptions } from "../src/ws/terminalSocket.js";
+import { authorizeUpgrade, isAllowedBrowserOrigin, parseClientMessage, type TerminalSocketOptions } from "../src/ws/terminalSocket.js";
 
 test("websocket auth accepts encoded owner token subprotocol without putting token in the URL", () => {
   const token = "test-owner-token-1234567890";
@@ -56,6 +56,37 @@ test("non-loopback backend bind requires an explicit operator override", () => {
   assert.doesNotThrow(() => assertAllowedBindHost("::1", false));
   assert.throws(() => assertAllowedBindHost("0.0.0.0", false), /Refusing to bind/);
   assert.doesNotThrow(() => assertAllowedBindHost("0.0.0.0", true));
+});
+
+test("terminal socket keeps create and attach size validation strict while ignoring invalid resize", () => {
+  const limits = { maxInputBytes: 16_384 };
+
+  assert.throws(() => parseClientMessage(JSON.stringify({
+    type: "createSession",
+    requestId: "create-1",
+    hostId: "mock-local",
+    cwd: "/tmp",
+    size: { cols: 0, rows: 0 }
+  }), limits), /valid terminal size is required/);
+
+  assert.throws(() => parseClientMessage(JSON.stringify({
+    type: "attachSession",
+    requestId: "attach-1",
+    sessionId: "session-1",
+    size: { cols: 120, rows: 0 }
+  }), limits), /valid terminal size is required/);
+
+  const invalidResize = parseClientMessage(JSON.stringify({
+    type: "resize",
+    sessionId: "session-1",
+    size: { cols: 0, rows: 0 }
+  }), limits);
+
+  assert.deepEqual(invalidResize, {
+    type: "invalidResize",
+    sessionId: "session-1",
+    reason: "valid terminal size is required"
+  });
 });
 
 test("audit log and sqlite state files are private to the local user", async () => {

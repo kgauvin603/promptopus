@@ -5,8 +5,12 @@ import {
   canAutoAttachSession,
   canAttachSession,
   canTerminateSession,
+  DEFAULT_TERMINAL_SIZE,
   emptyPausedOutputBuffer,
-  selectFocusedSessionId
+  selectFocusedSessionId,
+  terminalSizeOrDefault,
+  terminalSizesEqual,
+  validTerminalSizeOrNull
 } from "../src/components/terminalPaneState.js";
 
 test("selectFocusedSessionId preserves focus when the session still exists", () => {
@@ -27,6 +31,16 @@ test("appendPausedOutput keeps a bounded buffer and counts dropped chunks", () =
 
   assert.deepEqual(buffer.chunks, ["two", "three"]);
   assert.equal(buffer.droppedChunks, 1);
+});
+
+test("terminal sizing helpers enforce production bounds and fallback defaults", () => {
+  assert.deepEqual(validTerminalSizeOrNull({ cols: 20, rows: 5 }), { cols: 20, rows: 5 });
+  assert.deepEqual(validTerminalSizeOrNull({ cols: 500, rows: 200 }), { cols: 500, rows: 200 });
+  assert.equal(validTerminalSizeOrNull({ cols: 19, rows: 24 }), null);
+  assert.equal(validTerminalSizeOrNull({ cols: 120.5, rows: 32 }), null);
+  assert.deepEqual(terminalSizeOrDefault({ cols: 0, rows: 0 }), DEFAULT_TERMINAL_SIZE);
+  assert.equal(terminalSizesEqual({ cols: 120, rows: 32 }, { cols: 120, rows: 32 }), true);
+  assert.equal(terminalSizesEqual({ cols: 120, rows: 32 }, { cols: 121, rows: 32 }), false);
 });
 
 test("attach and terminate eligibility follow session status and socket state", () => {

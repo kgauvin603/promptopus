@@ -7,7 +7,11 @@ import {
   canAutoAttachSession,
   canAttachSession,
   canTerminateSession,
+  DEFAULT_TERMINAL_SIZE,
   emptyPausedOutputBuffer,
+  terminalSizeOrDefault,
+  terminalSizesEqual,
+  validTerminalSizeOrNull,
   type PausedOutputBuffer
 } from "./terminalPaneState.js";
 
@@ -42,10 +46,16 @@ export function TerminalPane(props: Props) {
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const latestRef = useRef<LatestPaneState | null>(null);
+  const terminalReadyRef = useRef(false);
   const pausedRef = useRef(false);
   const pausedOutputRef = useRef<PausedOutputBuffer>(emptyPausedOutputBuffer());
   const autoAttachSessionRef = useRef<string | null>(null);
+  const lastSentSizeRef = useRef<TerminalSize | null>(null);
+  const openFrameRef = useRef<number | null>(null);
+  const resizeFrameRef = useRef<number | null>(null);
+  const subscribeOutputRef = useRef(props.subscribeOutput);
   const [attached, setAttached] = useState(false);
+  const [terminalReady, setTerminalReady] = useState(false);
   const [paused, setPaused] = useState(false);
   const [pausedOutput, setPausedOutput] = useState<PausedOutputBuffer>(() => emptyPausedOutputBuffer());
   const [confirmTerminate, setConfirmTerminate] = useState(false);
@@ -61,10 +71,20 @@ export function TerminalPane(props: Props) {
     onResize: props.onResize
   };
 
+  useEffect(() => {
+    subscribeOutputRef.current = props.subscribeOutput;
+  }, [props.subscribeOutput]);
+
   const resetPausedOutput = useCallback(() => {
     const empty = emptyPausedOutputBuffer();
     pausedOutputRef.current = empty;
     setPausedOutput(empty);
+  }, []);
+
+  const readTerminalSize = useCallback((): TerminalSize | null => {
+    const terminal = terminalRef.current;
+    if (!terminal) return null;
+    return validTerminalSizeOrNull({ cols: terminal.cols, rows: terminal.rows });
   }, []);
 
   const fitTerminal = useCallback((): TerminalSize | null => {
@@ -74,29 +94,51 @@ export function TerminalPane(props: Props) {
 
     try {
       fitAddon.fit();
-      return { cols: terminal.cols, rows: terminal.rows };
+      return readTerminalSize();
     } catch {
       return null;
     }
-  }, []);
+  }, [readTerminalSize]);
 
   const currentTerminalSize = useCallback((): TerminalSize => {
-    const fitted = fitTerminal();
-    if (fitted) return fitted;
-    const terminal = terminalRef.current;
-    return terminal ? { cols: terminal.cols, rows: terminal.rows } : { cols: 120, rows: 32 };
+    return terminalSizeOrDefault(fitTerminal() ?? readTerminalSize());
+  }, [fitTerminal, readTerminalSize]);
+
+  const setAttachedState = useCallback((nextAttached: boolean) => {
+    if (latestRef.current) latestRef.current.attached = nextAttached;
+    setAttached(nextAttached);
+  }, []);
+
+  const sendResizeIfChanged = useCallback(() => {
+    const size = fitTerminal();
+    const latest = latestRef.current;
+    if (!size || !latest || !latest.connected || !latest.attached || latest.status === "exited") return;
+    if (terminalSizesEqual(lastSentSizeRef.current, size)) return;
+    lastSentSizeRef.current = size;
+    latest.onResize(latest.sessionId, size);
   }, [fitTerminal]);
 
+  const scheduleResize = useCallback(() => {
+    if (!terminalReadyRef.current || resizeFrameRef.current !== null) return;
+    resizeFrameRef.current = window.requestAnimationFrame(() => {
+      resizeFrameRef.current = null;
+      sendResizeIfChanged();
+    });
+  }, [sendResizeIfChanged]);
+
   const attachPane = useCallback(() => {
-    if (!terminalRef.current || !canAttachSession(props.session.status, props.connected)) return;
-    props.onAttach(props.session.id, currentTerminalSize());
-    setAttached(true);
-  }, [currentTerminalSize, props.connected, props.onAttach, props.session.id, props.session.status]);
+    if (!terminalRef.current || !terminalReadyRef.current || !canAttachSession(props.session.status, props.connected)) return;
+    const size = currentTerminalSize();
+    props.onAttach(props.session.id, size);
+    lastSentSizeRef.current = size;
+    setAttachedState(true);
+  }, [currentTerminalSize, props.connected, props.onAttach, props.session.id, props.session.status, setAttachedState]);
 
   const detachPane = useCallback(() => {
     props.onDetach(props.session.id);
-    setAttached(false);
-  }, [props.onDetach, props.session.id]);
+    lastSentSizeRef.current = null;
+    setAttachedState(false);
+  }, [props.onDetach, props.session.id, setAttachedState]);
 
   const resumeOutput = useCallback(() => {
     const buffered = pausedOutputRef.current;
@@ -115,11 +157,15 @@ export function TerminalPane(props: Props) {
   useEffect(() => {
     if (!containerRef.current || terminalRef.current) return;
     const container = containerRef.current;
+    terminalReadyRef.current = false;
+    setTerminalReady(false);
     const terminal = new Terminal({
       cursorBlink: true,
       convertEol: true,
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
       fontSize: 13,
+      cols: DEFAULT_TERMINAL_SIZE.cols,
+      rows: DEFAULT_TERMINAL_SIZE.rows,
       theme: {
         background: "#0b1020",
         foreground: "#d8e2ff"
@@ -131,7 +177,15 @@ export function TerminalPane(props: Props) {
     terminal.open(containerRef.current);
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
-    fitTerminal();
+
+    openFrameRef.current = window.requestAnimationFrame(() => {
+      openFrameRef.current = null;
+      if (terminalRef.current !== terminal) return;
+      fitTerminal();
+      terminalReadyRef.current = true;
+      setTerminalReady(true);
+      scheduleResize();
+    });
 
     const dataDisposable = terminal.onData((data) => {
       const latest = latestRef.current;
@@ -145,51 +199,56 @@ export function TerminalPane(props: Props) {
     container.addEventListener("focusin", focusListener);
 
     const resizeObserver = new ResizeObserver(() => {
-      const size = fitTerminal();
-      const latest = latestRef.current;
-      if (!size || !latest || !latest.connected || !latest.attached || latest.status === "exited") return;
-      latest.onResize(latest.sessionId, size);
+      scheduleResize();
     });
     resizeObserver.observe(container);
 
     return () => {
+      if (openFrameRef.current !== null) {
+        window.cancelAnimationFrame(openFrameRef.current);
+        openFrameRef.current = null;
+      }
+      if (resizeFrameRef.current !== null) {
+        window.cancelAnimationFrame(resizeFrameRef.current);
+        resizeFrameRef.current = null;
+      }
       resizeObserver.disconnect();
       dataDisposable.dispose();
       container.removeEventListener("focusin", focusListener);
+      fitAddon.dispose();
       terminal.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
+      terminalReadyRef.current = false;
     };
-  }, [fitTerminal, props.session.id]);
+  }, [fitTerminal, scheduleResize]);
 
   useLayoutEffect(() => {
-    const frame = window.requestAnimationFrame(() => {
-      const size = fitTerminal();
-      const latest = latestRef.current;
-      if (!size || !latest || !latest.connected || !latest.attached || latest.status === "exited") return;
-      latest.onResize(latest.sessionId, size);
-    });
-
-    return () => window.cancelAnimationFrame(frame);
-  }, [fitTerminal, props.fullscreen]);
+    scheduleResize();
+  }, [props.fullscreen, scheduleResize, terminalReady]);
 
   useEffect(() => {
     autoAttachSessionRef.current = null;
-    setAttached(false);
+    lastSentSizeRef.current = null;
+    setAttachedState(false);
     setPaused(false);
     setConfirmTerminate(false);
     resetPausedOutput();
-  }, [props.session.id, resetPausedOutput]);
+  }, [props.session.id, resetPausedOutput, setAttachedState]);
 
   useEffect(() => {
+    if (!terminalReady) return;
+
     if (!props.connected) {
       autoAttachSessionRef.current = null;
-      setAttached(false);
+      lastSentSizeRef.current = null;
+      setAttachedState(false);
       return;
     }
 
     if (props.session.status === "exited") {
-      setAttached(false);
+      lastSentSizeRef.current = null;
+      setAttachedState(false);
       setConfirmTerminate(false);
       return;
     }
@@ -198,14 +257,14 @@ export function TerminalPane(props: Props) {
     if (autoAttachSessionRef.current === props.session.id) return;
     autoAttachSessionRef.current = props.session.id;
     attachPane();
-  }, [attachPane, props.connected, props.session.id, props.session.status]);
+  }, [attachPane, props.connected, props.session.id, props.session.status, setAttachedState, terminalReady]);
 
   useEffect(() => {
     pausedRef.current = paused;
   }, [paused]);
 
   useEffect(() => {
-    return props.subscribeOutput(props.session.id, (data) => {
+    return subscribeOutputRef.current(props.session.id, (data) => {
       if (pausedRef.current) {
         const next = appendPausedOutput(pausedOutputRef.current, data);
         pausedOutputRef.current = next;
@@ -215,7 +274,7 @@ export function TerminalPane(props: Props) {
 
       terminalRef.current?.write(data);
     });
-  }, [props.session.id, props.subscribeOutput]);
+  }, [props.session.id]);
 
   const handlePaneMouseDown = (event: MouseEvent<HTMLElement>) => {
     props.onFocus();
@@ -227,12 +286,13 @@ export function TerminalPane(props: Props) {
   const handleTerminate = () => {
     props.onTerminate(props.session.id);
     setConfirmTerminate(false);
-    setAttached(false);
+    lastSentSizeRef.current = null;
+    setAttachedState(false);
   };
 
   const attachDisabled = attached
     ? !props.connected
-    : !canAttachSession(props.session.status, props.connected);
+    : !terminalReady || !canAttachSession(props.session.status, props.connected);
   const terminateDisabled = !canTerminateSession(props.session.status);
   const paneTitleId = `terminal-title-${props.session.id}`;
   const terminalLabel = `Terminal output for ${props.session.name}`;

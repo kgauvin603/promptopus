@@ -87,8 +87,20 @@ test("mock session runs through the terminal WebSocket", async () => {
     assert.match(echo.data, /hello mock/);
 
     ws.send(JSON.stringify({ type: "resize", sessionId, size: { cols: 100, rows: 30 } }));
-    const resized = await messages.waitFor((message) => message.type === "output" && message.sessionId === sessionId && message.data.includes("resized to 100x30"));
-    assert.match(resized.data, /resized to 100x30/);
+    await assert.rejects(
+      messages.waitFor((message) => message.type === "output" && message.sessionId === sessionId && message.data.includes("resized to"), 100),
+      /Timed out/
+    );
+
+    ws.send(JSON.stringify({ type: "resize", sessionId, size: { cols: 0, rows: 0 } }));
+    await assert.rejects(
+      messages.waitFor((message) => message.type === "error" && message.message === "valid terminal size is required", 100),
+      /Timed out/
+    );
+
+    ws.send(JSON.stringify({ type: "resize", sessionId: "missing-session", size: { cols: 100, rows: 30 } }));
+    const unknownResize = await messages.waitFor((message) => message.type === "error" && message.message.includes("Unknown session id: missing-session"));
+    assert.equal(unknownResize.code, "bad_request");
 
     ws.send(JSON.stringify({ type: "ping", requestId: "after-resize" }));
     const pong = await messages.waitFor((message) => message.type === "pong" && message.requestId === "after-resize");

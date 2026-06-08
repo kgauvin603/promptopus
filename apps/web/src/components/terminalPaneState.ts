@@ -1,6 +1,19 @@
-import type { SessionStatus } from "@codex-mux/shared/protocol";
+import { isTerminalSize, type SessionStatus, type TerminalSize } from "@codex-mux/shared/protocol";
 
 export const PAUSED_OUTPUT_CHUNK_LIMIT = 500;
+export const DEFAULT_TERMINAL_SIZE: TerminalSize = { cols: 120, rows: 32 };
+
+export function validTerminalSizeOrNull(size: TerminalSize | null | undefined): TerminalSize | null {
+  return isTerminalSize(size) ? size : null;
+}
+
+export function terminalSizeOrDefault(size: TerminalSize | null | undefined): TerminalSize {
+  return validTerminalSizeOrNull(size) ?? DEFAULT_TERMINAL_SIZE;
+}
+
+export function terminalSizesEqual(left: TerminalSize | null | undefined, right: TerminalSize | null | undefined): boolean {
+  return Boolean(left && right && left.cols === right.cols && left.rows === right.rows);
+}
 
 export interface PausedOutputBuffer {
   chunks: string[];

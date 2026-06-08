@@ -1,11 +1,14 @@
 import type { TerminalExit, TerminalProcess } from "../TerminalProcess.js";
 
+const MOCK_RESIZE_DEBUG_ENV = "CODEX_MUX_MOCK_RESIZE_DEBUG";
+
 export class MockTerminalProcess implements TerminalProcess {
   private dataCallbacks = new Set<(data: string) => void>();
   private exitCallbacks = new Set<(exit: TerminalExit) => void>();
   private interval: NodeJS.Timeout | undefined;
   private pendingOutput: string[] = [];
   private closed = false;
+  private readonly debugResize = isMockResizeDebugEnabled();
 
   constructor(private readonly name: string, private readonly cwd: string) {
     this.emit(`\x1b[32mMock Codex session ready\x1b[0m\r\n`);
@@ -27,6 +30,7 @@ export class MockTerminalProcess implements TerminalProcess {
 
   resize(cols: number, rows: number): void {
     if (this.closed) return;
+    if (!this.debugResize) return;
     this.emit(`\r\n\x1b[90mresized to ${cols}x${rows}\x1b[0m\r\n`);
   }
 
@@ -67,4 +71,8 @@ export class MockTerminalProcess implements TerminalProcess {
     clearInterval(this.interval);
     this.interval = undefined;
   }
+}
+
+function isMockResizeDebugEnabled(): boolean {
+  return process.env[MOCK_RESIZE_DEBUG_ENV] === "1" || process.env[MOCK_RESIZE_DEBUG_ENV] === "true";
 }

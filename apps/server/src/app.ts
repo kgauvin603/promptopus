@@ -30,7 +30,8 @@ export async function buildApp(env: AppEnv) {
     auth,
     sessionManager,
     publicOrigin: env.CODEX_MUX_PUBLIC_ORIGIN,
-    maxInputBytes: env.CODEX_MUX_MAX_INPUT_BYTES
+    maxInputBytes: env.CODEX_MUX_MAX_INPUT_BYTES,
+    logger: app.log
   });
 
   await app.register(cors, {
