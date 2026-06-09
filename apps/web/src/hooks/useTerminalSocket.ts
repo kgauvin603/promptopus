@@ -13,7 +13,7 @@ export type ConnectionState = "idle" | "connecting" | "connected" | "disconnecte
 
 const INITIAL_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5_000;
-const RECONNECTING_ERROR = "WebSocket disconnected; retrying...";
+export const RECONNECTING_ERROR = "WebSocket disconnected; retrying...";
 
 export interface CreateSessionInput {
   hostId: string;
@@ -266,6 +266,7 @@ export function useTerminalSocket(token: string | null) {
 
   const reconnect = useCallback(() => {
     attachedSessionIds.current.clear();
+    setLastError(null);
     setConnectionState("connecting");
     setConnected(false);
     setConnectionAttempt((attempt) => attempt + 1);

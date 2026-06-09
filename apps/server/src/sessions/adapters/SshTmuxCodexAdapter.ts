@@ -45,6 +45,7 @@ export class SshTmuxCodexProcess implements TerminalProcess {
   private readonly exitCallbacks = new Set<(exit: TerminalExit) => void>();
   private ptyProcess: Awaited<ReturnType<NodePtyModule["spawn"]>> | undefined;
   private bufferedWrites: string[] = [];
+  private pendingResize: { cols: number; rows: number } | undefined;
   private closed = false;
 
   constructor(private readonly options: SshTmuxOptions) {
@@ -61,7 +62,13 @@ export class SshTmuxCodexProcess implements TerminalProcess {
   }
 
   resize(cols: number, rows: number): void {
-    this.ptyProcess?.resize(cols, rows);
+    if (this.closed) return;
+    if (!this.ptyProcess) {
+      this.pendingResize = { cols, rows };
+      return;
+    }
+    this.ptyProcess.resize(cols, rows);
+    this.resizeRemoteTmuxSession(cols, rows);
   }
 
   dispose(): void {
@@ -114,6 +121,11 @@ export class SshTmuxCodexProcess implements TerminalProcess {
         const signal = event.signal == null ? null : String(event.signal);
         for (const callback of this.exitCallbacks) callback({ exitCode: event.exitCode, signal });
       });
+      if (this.pendingResize) {
+        this.ptyProcess.resize(this.pendingResize.cols, this.pendingResize.rows);
+        this.resizeRemoteTmuxSession(this.pendingResize.cols, this.pendingResize.rows);
+        this.pendingResize = undefined;
+      }
       for (const data of this.bufferedWrites) this.ptyProcess.write(data);
       this.bufferedWrites = [];
     } catch (error) {
@@ -152,6 +164,32 @@ export class SshTmuxCodexProcess implements TerminalProcess {
       this.emit(`\r\n\x1b[31mremote tmux kill did not complete cleanly: ${detail}\x1b[0m\r\n`);
     });
   }
+
+  private resizeRemoteTmuxSession(cols: number, rows: number): void {
+    const { host, tmuxName, sshBatchMode } = this.options;
+    let args: string[];
+    try {
+      args = buildSshTmuxResizeSessionArgs({ host, tmuxName, sshBatchMode, cols, rows });
+    } catch (error) {
+      this.emit(`\r\n\x1b[31mfailed to build remote tmux resize command: ${error instanceof Error ? error.message : String(error)}\x1b[0m\r\n`);
+      return;
+    }
+
+    const child = spawnProcess("ssh", args, {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        TERM: "xterm-256color"
+      },
+      stdio: ["ignore", "ignore", "pipe"]
+    });
+
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (data: string) => this.emit(data));
+    child.on("error", (error) => {
+      this.emit(`\r\n\x1b[31mfailed to request remote tmux resize: ${error.message}\x1b[0m\r\n`);
+    });
+  }
 }
 
 export function buildSshTmuxCodexArgs(options: SshTmuxArgsOptions): string[] {
@@ -171,7 +209,14 @@ export function buildSshTmuxKillSessionArgs(options: Pick<SshTmuxArgsOptions, "h
   return args;
 }
 
-function buildSshBaseArgs(options: { allocateTty: boolean; sshBatchMode: boolean }): string[] {
+export function buildSshTmuxResizeSessionArgs(options: Pick<SshTmuxArgsOptions, "host" | "tmuxName" | "sshBatchMode"> & { cols: number; rows: number }): string[] {
+  assertSafeSshAlias(options.host.sshAlias);
+  const args = buildSshBaseArgs({ allocateTty: false, sshBatchMode: options.sshBatchMode });
+  args.push(options.host.sshAlias, buildRemoteTmuxResizeCommand(options.tmuxName, options.cols, options.rows));
+  return args;
+}
+
+export function buildSshBaseArgs(options: { allocateTty: boolean; sshBatchMode: boolean }): string[] {
   const args = [
     options.allocateTty ? "-tt" : "-T",
     "-o",
@@ -200,6 +245,12 @@ export function buildRemoteTmuxKillCommand(tmuxName: string): string {
   return `exec tmux kill-session -t ${shellQuote(safeTmuxName)}`;
 }
 
+export function buildRemoteTmuxResizeCommand(tmuxName: string, cols: number, rows: number): string {
+  assertRemoteTerminalSize(cols, rows);
+  const safeTmuxName = sanitizeTmuxName(tmuxName);
+  return `exec tmux resize-window -t ${shellQuote(safeTmuxName)} -x ${cols} -y ${rows}`;
+}
+
 export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codexCommand: string): string {
   // Remote command is interpreted by the remote user's login shell. Keep all variable
   // parts quoted and never accept this command shape directly from the browser.
@@ -208,4 +259,13 @@ export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codex
   const codexArgv = parseCodexCommand(codexCommand).map((part) => shellQuote(part)).join(" ");
   const inner = `cd ${shellQuote(normalizedCwd)} && exec ${codexArgv}`;
   return `tmux new-session -A -s ${shellQuote(safeTmuxName)} ${shellQuote(inner)}`;
+}
+
+function assertRemoteTerminalSize(cols: number, rows: number): void {
+  if (!Number.isInteger(cols) || cols < 20 || cols > 500) {
+    throw new Error("terminal cols must be an integer between 20 and 500");
+  }
+  if (!Number.isInteger(rows) || rows < 5 || rows > 200) {
+    throw new Error("terminal rows must be an integer between 5 and 200");
+  }
 }

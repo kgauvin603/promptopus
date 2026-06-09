@@ -20,6 +20,7 @@ const HostSchema = z.object({
   codexCommand: z.string().min(1).default("codex"),
   enabled: z.boolean().default(true),
   adapter: z.enum(["mock", "ssh-tmux-codex", "local-pty", "codex-app-server"]).default("ssh-tmux-codex"),
+  tmuxPrefix: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, "tmuxPrefix may contain only letters, digits, underscores, and hyphens").optional(),
   appServer: AppServerOptionsSchema
 });
 
@@ -46,12 +47,15 @@ export class HostRegistry {
         assertSafeSshAlias(host.sshAlias);
         parseCodexCommand(host.codexCommand);
       }
-      normalizeRemotePath(host.defaultCwd);
-      for (const allowed of host.allowedCwds) normalizeRemotePath(allowed);
-      if (!isPathAllowed(host.defaultCwd, host.allowedCwds)) {
+      const normalizedHost: HostConfig = {
+        ...host,
+        defaultCwd: normalizeRemotePath(host.defaultCwd),
+        allowedCwds: host.allowedCwds.map((allowed) => normalizeRemotePath(allowed))
+      };
+      if (!isPathAllowed(normalizedHost.defaultCwd, normalizedHost.allowedCwds)) {
         throw new Error(`defaultCwd for host ${host.id} is outside allowedCwds`);
       }
-      this.byId.set(host.id, host);
+      this.byId.set(host.id, normalizedHost);
     }
   }
 
@@ -64,8 +68,19 @@ export class HostRegistry {
     if (!fs.existsSync(resolved)) {
       throw new Error(`Hosts file not found: ${resolved}. Run npm run init:local.`);
     }
-    const data = JSON.parse(fs.readFileSync(resolved, "utf8")) as unknown;
-    const parsed = HostsFileSchema.parse(data);
+    let data: unknown;
+    try {
+      data = JSON.parse(fs.readFileSync(resolved, "utf8")) as unknown;
+    } catch (error) {
+      throw new Error(`Invalid hosts file JSON at ${resolved}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    const result = HostsFileSchema.safeParse(data);
+    if (!result.success) {
+      throw new Error(formatHostsFileError(resolved, result.error));
+    }
+
+    const parsed = result.data;
     return new HostRegistry(parsed.hosts as HostConfig[], options);
   }
 
@@ -94,4 +109,15 @@ export class HostRegistry {
     }
     return normalized;
   }
+}
+
+function formatHostsFileError(file: string, error: z.ZodError): string {
+  const details = error.issues.map((issue) => {
+    const key = issue.path.join(".") || "hosts";
+    return `- ${key}: ${issue.message}`;
+  });
+  return [
+    `Invalid hosts file: ${file}`,
+    ...details
+  ].join("\n");
 }

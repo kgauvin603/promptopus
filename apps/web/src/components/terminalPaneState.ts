@@ -1,4 +1,4 @@
-import { isTerminalSize, type SessionStatus, type TerminalSize } from "@codex-mux/shared/protocol";
+import { isTerminalSize, type SessionStatus, type SessionSummary, type TerminalSize } from "@codex-mux/shared/protocol";
 
 export const PAUSED_OUTPUT_CHUNK_LIMIT = 500;
 export const DEFAULT_TERMINAL_SIZE: TerminalSize = { cols: 120, rows: 32 };
@@ -49,9 +49,41 @@ export function canAttachSession(status: SessionStatus, connected: boolean): boo
 }
 
 export function canAutoAttachSession(status: SessionStatus, connected: boolean): boolean {
-  return canAttachSession(status, connected) && status !== "recoverable";
+  return canAttachSession(status, connected) && status !== "stale";
 }
 
 export function canTerminateSession(status: SessionStatus): boolean {
-  return status !== "exited" && status !== "recoverable";
+  return status !== "exited" && status !== "stale";
+}
+
+export function formatSessionTimestamp(value: string): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "unknown";
+
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(date);
+}
+
+export function sessionInfoText(session: SessionSummary): string {
+  const lines = [
+    `Name: ${session.name}`,
+    `Session ID: ${session.id}`,
+    `Host: ${session.hostLabel} (${session.hostId})`,
+    `Adapter: ${session.adapter}`,
+    `CWD: ${session.cwd}`,
+    `tmux: ${session.tmuxName}`,
+    `Status: ${session.status}`,
+    `Created: ${session.createdAt}`,
+    `Updated: ${session.updatedAt}`
+  ];
+
+  if (session.exitCode !== undefined && session.exitCode !== null) lines.push(`Exit code: ${session.exitCode}`);
+  if (session.exitSignal !== undefined && session.exitSignal !== null) lines.push(`Exit signal: ${session.exitSignal}`);
+  if (session.errorMessage) lines.push(`Last error: ${session.errorMessage}`);
+
+  return lines.join("\n");
 }

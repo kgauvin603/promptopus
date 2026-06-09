@@ -5,7 +5,7 @@ import type { IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { OwnerTokenAuth } from "../src/auth/ownerToken.js";
+import { OwnerTokenAuth, redactedRequestPath } from "../src/auth/ownerToken.js";
 import { assertAllowedBindHost } from "../src/config/env.js";
 import { AuditLog } from "../src/db/auditLog.js";
 import { SessionStore } from "../src/db/sessionStore.js";
@@ -21,6 +21,11 @@ test("websocket auth accepts encoded owner token subprotocol without putting tok
 
   assert.equal(auth.isAuthorizedUpgrade(request, null), true);
   assert.equal(auth.isAuthorizedUpgrade(fakeUpgrade({ "sec-websocket-protocol": ownerTokenSubprotocol("wrong-token") }), null), false);
+});
+
+test("auth failure audit paths omit query strings", () => {
+  assert.equal(redactedRequestPath("/api/hosts?token=secret&cwd=/tmp"), "/api/hosts");
+  assert.equal(redactedRequestPath("not a url %"), "/");
 });
 
 test("websocket upgrade requires both an allowed browser origin and valid owner token", () => {
@@ -93,23 +98,26 @@ test("audit log and sqlite state files are private to the local user", async () 
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-permissions-test-"));
 
   try {
-    const store = new SessionStore("./.local/codex-mux.sqlite", repoRoot);
+    const store = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
     const auditLog = new AuditLog("./.local/audit/audit.jsonl", repoRoot, store);
     auditLog.write({
       type: "session.created",
       actor: "test",
       sessionId: "session-1",
       hostId: "devbox",
-      cwd: "/home/you/projects/app"
+      cwd: "/home/you/projects/app",
+      adapter: "ssh-tmux-codex",
+      result: "success"
     });
 
     assert.equal((await stat(path.join(repoRoot, ".local"))).mode & 0o777, 0o700);
+    assert.equal((await stat(path.join(repoRoot, ".local", "state"))).mode & 0o777, 0o700);
     assert.equal((await stat(path.join(repoRoot, ".local", "audit"))).mode & 0o777, 0o700);
     assert.equal((await stat(path.join(repoRoot, ".local", "audit", "audit.jsonl"))).mode & 0o777, 0o600);
-    assert.equal((await stat(path.join(repoRoot, ".local", "codex-mux.sqlite"))).mode & 0o777, 0o600);
+    assert.equal((await stat(path.join(repoRoot, ".local", "state", "codex-mux.sqlite"))).mode & 0o777, 0o600);
 
     for (const suffix of ["-wal", "-shm"]) {
-      const filePath = path.join(repoRoot, ".local", `codex-mux.sqlite${suffix}`);
+      const filePath = path.join(repoRoot, ".local", "state", `codex-mux.sqlite${suffix}`);
       if (fs.existsSync(filePath)) assert.equal((await stat(filePath)).mode & 0o777, 0o600);
     }
 

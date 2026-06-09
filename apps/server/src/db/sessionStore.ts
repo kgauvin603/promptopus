@@ -2,10 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import DatabaseConstructor from "better-sqlite3";
 import type BetterSqlite3 from "better-sqlite3";
-import type { SessionStatus, SessionSummary } from "@codex-mux/shared/protocol";
+import type { AdapterKind, SessionStatus, SessionSummary } from "@codex-mux/shared/protocol";
 import type { AuditEventRecord } from "./auditLog.js";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 interface SessionRow {
   id: string;
@@ -13,6 +13,7 @@ interface SessionRow {
   cwd: string;
   tmux_name: string;
   name: string;
+  adapter: AdapterKind;
   status: SessionStatus;
   created_at: string;
   updated_at: string;
@@ -27,6 +28,7 @@ export interface PersistedSessionMetadata {
   cwd: string;
   tmuxName: string;
   name: string;
+  adapter: AdapterKind;
   status: SessionStatus;
   createdAt: string;
   updatedAt: string;
@@ -44,6 +46,7 @@ export class SessionStore {
     cwd: string;
     tmuxName: string;
     name: string;
+    adapter: AdapterKind;
     status: SessionStatus;
     createdAt: string;
     updatedAt: string;
@@ -51,7 +54,8 @@ export class SessionStore {
     exitSignal: string | null;
     errorMessage: string | null;
   }]>;
-  private readonly listRecoverableStatement: BetterSqlite3.Statement<[], SessionRow>;
+  private readonly listStaleStatement: BetterSqlite3.Statement<[], SessionRow>;
+  private readonly listSessionsStatement: BetterSqlite3.Statement<[], SessionRow>;
   private readonly insertAuditEventStatement: BetterSqlite3.Statement<[{
     timestamp: string;
     type: string;
@@ -59,6 +63,8 @@ export class SessionStore {
     sessionId: string | null;
     hostId: string | null;
     cwd: string | null;
+    adapter: string | null;
+    result: string;
     metadataJson: string | null;
   }]>;
 
@@ -80,6 +86,7 @@ export class SessionStore {
         cwd,
         tmux_name,
         name,
+        adapter,
         status,
         created_at,
         updated_at,
@@ -93,6 +100,7 @@ export class SessionStore {
         @cwd,
         @tmuxName,
         @name,
+        @adapter,
         @status,
         @createdAt,
         @updatedAt,
@@ -105,19 +113,21 @@ export class SessionStore {
         cwd = excluded.cwd,
         tmux_name = excluded.tmux_name,
         name = excluded.name,
+        adapter = excluded.adapter,
         status = excluded.status,
         updated_at = excluded.updated_at,
         exit_code = excluded.exit_code,
         exit_signal = excluded.exit_signal,
         error_message = excluded.error_message
     `);
-    this.listRecoverableStatement = this.db.prepare(`
+    this.listStaleStatement = this.db.prepare(`
       SELECT
         id,
         host_id,
         cwd,
         tmux_name,
         name,
+        adapter,
         status,
         created_at,
         updated_at,
@@ -128,6 +138,23 @@ export class SessionStore {
       WHERE status NOT IN ('exited', 'error')
       ORDER BY updated_at DESC
     `);
+    this.listSessionsStatement = this.db.prepare(`
+      SELECT
+        id,
+        host_id,
+        cwd,
+        tmux_name,
+        name,
+        adapter,
+        status,
+        created_at,
+        updated_at,
+        exit_code,
+        exit_signal,
+        error_message
+      FROM sessions
+      ORDER BY updated_at DESC
+    `);
     this.insertAuditEventStatement = this.db.prepare(`
       INSERT INTO audit_events (
         timestamp,
@@ -136,6 +163,8 @@ export class SessionStore {
         session_id,
         host_id,
         cwd,
+        adapter,
+        result,
         metadata_json
       )
       VALUES (
@@ -145,6 +174,8 @@ export class SessionStore {
         @sessionId,
         @hostId,
         @cwd,
+        @adapter,
+        @result,
         @metadataJson
       )
     `);
@@ -157,6 +188,7 @@ export class SessionStore {
       cwd: summary.cwd,
       tmuxName: summary.tmuxName,
       name: summary.name,
+      adapter: summary.adapter,
       status: summary.status,
       createdAt: summary.createdAt,
       updatedAt: summary.updatedAt,
@@ -167,20 +199,47 @@ export class SessionStore {
     this.chmodDatabaseFiles();
   }
 
+  listStaleSessions(): PersistedSessionMetadata[] {
+    return this.listStaleStatement.all().map((row) => this.rowToSession(row));
+  }
+
   listRecoverableSessions(): PersistedSessionMetadata[] {
-    return this.listRecoverableStatement.all().map((row) => ({
+    return this.listStaleSessions();
+  }
+
+  listSessions(): PersistedSessionMetadata[] {
+    return this.listSessionsStatement.all().map((row) => this.rowToSession(row));
+  }
+
+  deleteSessionsByStatus(statuses: SessionStatus[]): number {
+    if (statuses.length === 0) return 0;
+    const rows = this.db.prepare<[string], { id: string }>(`
+      SELECT id FROM sessions
+      WHERE status IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(statuses));
+    this.db.prepare<[string]>(`
+      DELETE FROM sessions
+      WHERE status IN (SELECT value FROM json_each(?))
+    `).run(JSON.stringify(statuses));
+    this.chmodDatabaseFiles();
+    return rows.length;
+  }
+
+  private rowToSession(row: SessionRow): PersistedSessionMetadata {
+    return {
       id: row.id,
       hostId: row.host_id,
       cwd: row.cwd,
       tmuxName: row.tmux_name,
       name: row.name,
+      adapter: row.adapter,
       status: row.status,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       exitCode: row.exit_code,
       exitSignal: row.exit_signal,
       errorMessage: row.error_message
-    }));
+    };
   }
 
   writeAuditEvent(event: AuditEventRecord): void {
@@ -191,6 +250,8 @@ export class SessionStore {
       sessionId: event.sessionId ?? null,
       hostId: event.hostId ?? null,
       cwd: event.cwd ?? null,
+      adapter: event.adapter ?? null,
+      result: event.result,
       metadataJson: event.metadata === undefined ? null : JSON.stringify(event.metadata)
     });
     this.chmodDatabaseFiles();
@@ -203,20 +264,83 @@ export class SessionStore {
   private initializeSchema(): void {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
+    this.migrateSessionsTable();
+    this.migrateAuditTable();
+    this.createIndexes();
+    this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
+  }
+
+  private migrateSessionsTable(): void {
+    if (!this.tableExists("sessions")) {
+      this.createSessionsTable("sessions");
+      return;
+    }
+
+    const columns = this.tableColumns("sessions");
+    const currentVersion = Number(this.db.pragma("user_version", { simple: true }));
+    const needsMigration =
+      !columns.has("adapter") ||
+      currentVersion < SCHEMA_VERSION;
+
+    if (!needsMigration) return;
+
+    this.createSessionsTable("sessions_next");
+    const adapterExpression = columns.has("adapter") ? "adapter" : "'ssh-tmux-codex'";
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS sessions (
+      INSERT INTO sessions_next (
+        id,
+        host_id,
+        cwd,
+        tmux_name,
+        name,
+        adapter,
+        status,
+        created_at,
+        updated_at,
+        exit_code,
+        exit_signal,
+        error_message
+      )
+      SELECT
+        id,
+        host_id,
+        cwd,
+        tmux_name,
+        name,
+        ${adapterExpression},
+        CASE status
+          WHEN 'recoverable' THEN 'stale'
+          WHEN 'creating' THEN 'connecting'
+          ELSE status
+        END,
+        created_at,
+        updated_at,
+        exit_code,
+        exit_signal,
+        error_message
+      FROM sessions
+      WHERE status IN ('creating', 'connecting', 'connected', 'detached', 'recoverable', 'stale', 'exited', 'error');
+
+      DROP TABLE sessions;
+      ALTER TABLE sessions_next RENAME TO sessions;
+    `);
+  }
+
+  private createSessionsTable(tableName: string): void {
+    this.db.exec(`
+      CREATE TABLE ${tableName} (
         id TEXT PRIMARY KEY,
         host_id TEXT NOT NULL,
         cwd TEXT NOT NULL,
         tmux_name TEXT NOT NULL,
         name TEXT NOT NULL,
+        adapter TEXT NOT NULL,
         status TEXT NOT NULL CHECK (
           status IN (
-            'creating',
             'connecting',
             'connected',
             'detached',
-            'recoverable',
+            'stale',
             'exited',
             'error'
           )
@@ -227,14 +351,27 @@ export class SessionStore {
         exit_signal TEXT,
         error_message TEXT
       ) STRICT;
+    `);
+  }
 
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_host_tmux
-        ON sessions(host_id, tmux_name);
+  private migrateAuditTable(): void {
+    if (!this.tableExists("audit_events")) {
+      this.createAuditTable();
+      return;
+    }
 
-      CREATE INDEX IF NOT EXISTS idx_sessions_status_updated
-        ON sessions(status, updated_at);
+    const columns = this.tableColumns("audit_events");
+    if (!columns.has("adapter")) {
+      this.db.exec("ALTER TABLE audit_events ADD COLUMN adapter TEXT;");
+    }
+    if (!columns.has("result")) {
+      this.db.exec("ALTER TABLE audit_events ADD COLUMN result TEXT NOT NULL DEFAULT 'success';");
+    }
+  }
 
-      CREATE TABLE IF NOT EXISTS audit_events (
+  private createAuditTable(): void {
+    this.db.exec(`
+      CREATE TABLE audit_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp TEXT NOT NULL,
         type TEXT NOT NULL,
@@ -242,8 +379,20 @@ export class SessionStore {
         session_id TEXT,
         host_id TEXT,
         cwd TEXT,
+        adapter TEXT,
+        result TEXT NOT NULL,
         metadata_json TEXT
       ) STRICT;
+    `);
+  }
+
+  private createIndexes(): void {
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_host_tmux
+        ON sessions(host_id, tmux_name);
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_status_updated
+        ON sessions(status, updated_at);
 
       CREATE INDEX IF NOT EXISTS idx_audit_events_session_time
         ON audit_events(session_id, timestamp);
@@ -251,8 +400,20 @@ export class SessionStore {
       CREATE INDEX IF NOT EXISTS idx_audit_events_type_time
         ON audit_events(type, timestamp);
 
-      PRAGMA user_version = ${SCHEMA_VERSION};
+      CREATE INDEX IF NOT EXISTS idx_audit_events_result_time
+        ON audit_events(result, timestamp);
     `);
+  }
+
+  private tableExists(tableName: string): boolean {
+    return this.db.prepare<[string], { name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+    ).get(tableName) !== undefined;
+  }
+
+  private tableColumns(tableName: string): Set<string> {
+    const rows = this.db.prepare<[], { name: string }>(`PRAGMA table_info(${tableName})`).all();
+    return new Set(rows.map((row) => row.name));
   }
 
   private chmodDatabaseFiles(): void {

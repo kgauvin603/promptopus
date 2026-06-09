@@ -32,6 +32,8 @@ export interface SessionManagerOptions {
   sessionStore?: SessionStore;
   sshBatchMode: boolean;
   maxSessions: number;
+  maxSessionsPerHost: number;
+  idleTimeoutMs: number;
   processFactory?: TerminalProcessFactory;
 }
 
@@ -49,9 +51,14 @@ export type TerminalProcessFactory = (input: TerminalProcessFactoryInput) => Ter
 
 export class SessionManager {
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly idleTimer: NodeJS.Timeout | undefined;
 
   constructor(private readonly options: SessionManagerOptions) {
-    this.restoreRecoverableSessions();
+    this.restoreStaleSessions();
+    if (options.idleTimeoutMs > 0) {
+      this.idleTimer = setInterval(() => this.expireIdleSessions(), Math.min(options.idleTimeoutMs, 60_000));
+      this.idleTimer.unref();
+    }
   }
 
   list(): SessionSummary[] {
@@ -64,11 +71,16 @@ export class SessionManager {
     }
 
     const host = this.options.hostRegistry.getEnabled(input.hostId);
+    if (this.activeSessionCount(host.id) >= this.options.maxSessionsPerHost) {
+      throw new Error(`Session limit reached for host ${host.id}: maximum ${this.options.maxSessionsPerHost} active sessions`);
+    }
+
     const cwd = this.options.hostRegistry.assertAllowedCwd(host, input.cwd);
     const id = nanoid(12);
     const now = new Date().toISOString();
     const displayName = input.name?.trim() || `${host.label} ${new Date().toLocaleTimeString()}`;
-    const tmuxName = sanitizeTmuxName(`codex-mux-${host.id}-${sanitizeId(displayName)}-${id}`);
+    const tmuxPrefix = sanitizeTmuxName(host.tmuxPrefix ?? "codex-mux");
+    const tmuxName = sanitizeTmuxName(`${tmuxPrefix}-${host.id}-${sanitizeId(displayName)}-${id}`);
 
     const summary: SessionSummary = {
       id,
@@ -104,7 +116,9 @@ export class SessionManager {
       sessionId: id,
       hostId: host.id,
       cwd,
-      metadata: { adapter: host.adapter, tmuxName }
+      adapter: host.adapter,
+      result: "success",
+      metadata: { tmuxName }
     });
 
     managed.summary = { ...managed.summary, status: "connected", updatedAt: new Date().toISOString() };
@@ -120,7 +134,7 @@ export class SessionManager {
       const host = this.options.hostRegistry.getEnabled(managed.summary.hostId);
       const cwd = this.options.hostRegistry.assertAllowedCwd(host, managed.summary.cwd);
       if (host.adapter !== "ssh-tmux-codex") {
-        throw new Error(`Session is not recoverable for adapter: ${host.adapter}`);
+        throw new Error(`Session cannot be reattached for adapter: ${host.adapter}`);
       }
 
       managed.summary = { ...this.withoutErrorMessage(managed.summary), status: "connecting", cwd, updatedAt: new Date().toISOString() };
@@ -135,14 +149,6 @@ export class SessionManager {
         mode: "attach-existing"
       });
       this.bindProcess(managed);
-      this.options.auditLog.write({
-        type: "session.reattach.started",
-        actor: "local-owner",
-        sessionId,
-        hostId: host.id,
-        cwd,
-        metadata: { tmuxName: managed.summary.tmuxName }
-      });
     }
     managed.process.resize(size.cols, size.rows);
     managed.summary = {
@@ -151,6 +157,18 @@ export class SessionManager {
       updatedAt: new Date().toISOString()
     };
     this.persist(managed.summary);
+    if (managed.process) {
+      this.options.auditLog.write({
+        type: "session.attached",
+        actor: "local-owner",
+        sessionId,
+        hostId: managed.summary.hostId,
+        cwd: managed.summary.cwd,
+        adapter: managed.summary.adapter,
+        result: "success",
+        metadata: { tmuxName: managed.summary.tmuxName }
+      });
+    }
     return { ...managed.summary };
   }
 
@@ -159,8 +177,7 @@ export class SessionManager {
     if (!managed) return null;
     managed.clients.delete(sender);
     if (managed.clients.size === 0 && managed.summary.status !== "exited" && managed.process) {
-      managed.summary = { ...managed.summary, status: "detached", updatedAt: new Date().toISOString() };
-      this.persist(managed.summary);
+      this.markDetached(managed, "client_detach");
     }
     return { ...managed.summary };
   }
@@ -169,35 +186,44 @@ export class SessionManager {
     for (const managed of this.sessions.values()) {
       managed.clients.delete(sender);
       if (managed.clients.size === 0 && managed.summary.status !== "exited" && managed.process) {
-        managed.summary = { ...managed.summary, status: "detached", updatedAt: new Date().toISOString() };
-        this.persist(managed.summary);
+        this.markDetached(managed, "sender_closed");
       }
     }
   }
 
   write(sessionId: string, data: string): void {
     const managed = this.mustGet(sessionId);
-    if (!managed.process) throw new Error(`Session is recoverable but not attached: ${sessionId}`);
+    if (!managed.process) throw new Error(`Session is stale but not attached: ${sessionId}`);
     managed.process.write(data);
   }
 
   resize(sessionId: string, size: TerminalSize): void {
     const managed = this.mustGet(sessionId);
-    if (!managed.process) throw new Error(`Session is recoverable but not attached: ${sessionId}`);
+    if (!managed.process) throw new Error(`Session is stale but not attached: ${sessionId}`);
     managed.process.resize(size.cols, size.rows);
   }
 
   terminate(sessionId: string, actor: string): SessionSummary {
     const managed = this.mustGet(sessionId);
-    if (!managed.process) throw new Error(`Recoverable session must be attached before it can be terminated: ${sessionId}`);
+    if (!managed.process) throw new Error(`Stale session must be attached before it can be terminated: ${sessionId}`);
     managed.process.kill();
     managed.summary = { ...managed.summary, status: "exited", updatedAt: new Date().toISOString() };
     this.persist(managed.summary);
-    this.options.auditLog.write({ type: "session.terminated", actor, sessionId, hostId: managed.summary.hostId, cwd: managed.summary.cwd });
+    this.options.auditLog.write({
+      type: "session.terminated",
+      actor,
+      sessionId,
+      hostId: managed.summary.hostId,
+      cwd: managed.summary.cwd,
+      adapter: managed.summary.adapter,
+      result: "success",
+      metadata: { tmuxName: managed.summary.tmuxName }
+    });
     return { ...managed.summary };
   }
 
   close(): void {
+    if (this.idleTimer) clearInterval(this.idleTimer);
     for (const managed of this.sessions.values()) {
       managed.clients.clear();
       const process = managed.process;
@@ -210,6 +236,16 @@ export class SessionManager {
       const status = managed.summary.adapter === "ssh-tmux-codex" ? "detached" : "exited";
       managed.summary = { ...managed.summary, status, updatedAt: new Date().toISOString() };
       this.persist(managed.summary);
+      this.options.auditLog.write({
+        type: "session.detached",
+        actor: "system",
+        sessionId: managed.summary.id,
+        hostId: managed.summary.hostId,
+        cwd: managed.summary.cwd,
+        adapter: managed.summary.adapter,
+        result: "success",
+        metadata: { reason: "server_close", tmuxName: managed.summary.tmuxName }
+      });
     }
   }
 
@@ -229,10 +265,11 @@ export class SessionManager {
     return managed;
   }
 
-  private activeSessionCount(): number {
+  private activeSessionCount(hostId?: string): number {
     let count = 0;
     for (const managed of this.sessions.values()) {
-      if (managed.summary.status !== "exited") count += 1;
+      if (hostId && managed.summary.hostId !== hostId) continue;
+      if (managed.summary.status !== "exited" && managed.summary.status !== "error") count += 1;
     }
     return count;
   }
@@ -243,8 +280,8 @@ export class SessionManager {
     for (const send of managed.clients) send(message);
   }
 
-  private restoreRecoverableSessions(): void {
-    const rows = this.options.sessionStore?.listRecoverableSessions() ?? [];
+  private restoreStaleSessions(): void {
+    const rows = this.options.sessionStore?.listStaleSessions() ?? [];
     for (const row of rows) {
       try {
         const host = this.options.hostRegistry.getEnabled(row.hostId);
@@ -260,7 +297,7 @@ export class SessionManager {
           cwd,
           tmuxName: row.tmuxName,
           adapter: host.adapter,
-          status: "recoverable",
+          status: "stale",
           createdAt: row.createdAt,
           updatedAt: now,
           exitCode: row.exitCode,
@@ -276,6 +313,8 @@ export class SessionManager {
           sessionId: row.id,
           hostId: row.hostId,
           cwd: row.cwd,
+          adapter: row.adapter,
+          result: "skipped",
           metadata: { reason: error instanceof Error ? error.message : String(error) }
         });
       }
@@ -290,12 +329,14 @@ export class SessionManager {
     process.onData((data) => this.broadcast(sessionId, { type: "output", sessionId, data }));
     process.onExit((exit) => {
       if (managed.process !== process) return;
+      const status = exit.exitCode === 0 ? "exited" : "error";
       managed.summary = {
         ...managed.summary,
-        status: "exited",
+        status,
         updatedAt: new Date().toISOString(),
         exitCode: exit.exitCode,
-        exitSignal: exit.signal
+        exitSignal: exit.signal,
+        ...(status === "error" ? { errorMessage: `Process exited with code ${exit.exitCode}` } : {})
       };
       this.persist(managed.summary);
       this.broadcast(sessionId, { type: "sessionClosed", sessionId, exitCode: exit.exitCode, exitSignal: exit.signal });
@@ -306,6 +347,8 @@ export class SessionManager {
         sessionId,
         hostId: managed.summary.hostId,
         cwd: managed.summary.cwd,
+        adapter: managed.summary.adapter,
+        result: exit.exitCode === 0 ? "success" : "failure",
         metadata: { exitCode: exit.exitCode, signal: exit.signal }
       });
     });
@@ -330,6 +373,53 @@ export class SessionManager {
 
   private persist(summary: SessionSummary): void {
     this.options.sessionStore?.upsertSession(summary);
+  }
+
+  private markDetached(managed: ManagedSession, reason: string): void {
+    managed.summary = { ...managed.summary, status: "detached", updatedAt: new Date().toISOString() };
+    this.persist(managed.summary);
+    this.options.auditLog.write({
+      type: "session.detached",
+      actor: "local-owner",
+      sessionId: managed.summary.id,
+      hostId: managed.summary.hostId,
+      cwd: managed.summary.cwd,
+      adapter: managed.summary.adapter,
+      result: "success",
+      metadata: { reason, tmuxName: managed.summary.tmuxName }
+    });
+  }
+
+  private expireIdleSessions(): void {
+    const now = Date.now();
+    for (const managed of this.sessions.values()) {
+      if (managed.summary.status !== "detached" || !managed.process) continue;
+      const updatedAt = Date.parse(managed.summary.updatedAt);
+      if (!Number.isFinite(updatedAt) || now - updatedAt < this.options.idleTimeoutMs) continue;
+
+      const process = managed.process;
+      managed.process = null;
+      process.dispose();
+      managed.summary = {
+        ...managed.summary,
+        status: managed.summary.adapter === "ssh-tmux-codex" ? "stale" : "exited",
+        updatedAt: new Date().toISOString(),
+        ...(managed.summary.adapter === "ssh-tmux-codex"
+          ? { errorMessage: "Local SSH process was disposed after the idle timeout. Attach to reconnect to the known tmux session." }
+          : {})
+      };
+      this.persist(managed.summary);
+      this.options.auditLog.write({
+        type: "session.detached",
+        actor: "system",
+        sessionId: managed.summary.id,
+        hostId: managed.summary.hostId,
+        cwd: managed.summary.cwd,
+        adapter: managed.summary.adapter,
+        result: "success",
+        metadata: { reason: "idle_timeout", tmuxName: managed.summary.tmuxName }
+      });
+    }
   }
 
   private withoutErrorMessage(summary: SessionSummary): SessionSummary {

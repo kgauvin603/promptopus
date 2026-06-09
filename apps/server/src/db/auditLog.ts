@@ -1,5 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { AdapterKind } from "@codex-mux/shared/protocol";
+
+export type AuditResult = "success" | "failure" | "skipped";
 
 export interface AuditEvent {
   type: string;
@@ -7,6 +10,8 @@ export interface AuditEvent {
   sessionId?: string;
   hostId?: string;
   cwd?: string;
+  adapter?: AdapterKind;
+  result: AuditResult;
   metadata?: Record<string, unknown>;
 }
 

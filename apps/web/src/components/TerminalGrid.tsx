@@ -30,11 +30,19 @@ export function TerminalGrid(props: Props) {
     if (!fullscreenId) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setFullscreenId(null);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setFullscreenId(null);
+      }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+  }, [fullscreenId]);
+
+  useEffect(() => {
+    document.body.classList.toggle("terminal-fullscreen-active", Boolean(fullscreenId));
+    return () => document.body.classList.remove("terminal-fullscreen-active");
   }, [fullscreenId]);
 
   if (props.sessions.length === 0) {
@@ -44,21 +52,31 @@ export function TerminalGrid(props: Props) {
         ? "No active socket connection"
         : "No sessions yet";
     const emptyCopy = props.connectionState === "connecting"
-      ? "Session controls will appear after the local WebSocket opens."
+      ? "Session controls stay ready while the browser waits for the local backend."
       : props.connectionState === "error" || props.connectionState === "disconnected"
-        ? "Use Reconnect after confirming the local server is running."
-        : "Start with the mock host, then enable real SSH hosts in config/hosts.local.json.";
+        ? "Confirm the backend is running, then use Reconnect."
+        : "Use the Mock Local host for a UI smoke test. For a real session, add an enabled SSH host in config/hosts.local.json and start from its allowlisted project directory.";
 
     return (
       <section className="empty-state" role="status" aria-live="polite">
         <h2>{emptyTitle}</h2>
         <p>{emptyCopy}</p>
+        <div className="empty-state-grid" aria-label="Session startup options">
+          <div>
+            <strong>Mock session</strong>
+            <span>Select the mock host and start a session without opening SSH.</span>
+          </div>
+          <div>
+            <strong>Real SSH session</strong>
+            <span>Enable a server-side host ID, choose an allowed cwd, then attach to the tmux-backed Codex terminal.</span>
+          </div>
+        </div>
       </section>
     );
   }
 
   return (
-    <main className="terminal-grid">
+    <main className={`terminal-grid ${fullscreenId ? "has-fullscreen" : ""}`} aria-label="Terminal sessions">
       {props.sessions.map((session) => (
         <TerminalPane
           key={session.id}
@@ -67,7 +85,10 @@ export function TerminalGrid(props: Props) {
           focused={focusedId === session.id}
           fullscreen={fullscreenId === session.id}
           onFocus={() => setFocusedId(session.id)}
-          onToggleFullscreen={() => setFullscreenId((current) => current === session.id ? null : session.id)}
+          onToggleFullscreen={() => {
+            setFocusedId(session.id);
+            setFullscreenId((current) => current === session.id ? null : session.id);
+          }}
           onInput={props.onInput}
           onResize={props.onResize}
           onAttach={props.onAttach}

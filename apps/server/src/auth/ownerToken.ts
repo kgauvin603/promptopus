@@ -1,8 +1,17 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { IncomingMessage } from "node:http";
 
+export type AuthFailureSink = (event: {
+  transport: "http" | "websocket";
+  path: string;
+  remoteAddress?: string;
+}) => void;
+
 export class OwnerTokenAuth {
-  constructor(private readonly token: string) {}
+  constructor(
+    private readonly token: string,
+    private readonly onFailure?: AuthFailureSink
+  ) {}
 
   isAuthorizedToken(value: string | undefined | null): boolean {
     return typeof value === "string" && value.length > 0 && constantTimeEquals(value, this.token);
@@ -17,6 +26,11 @@ export class OwnerTokenAuth {
 
   requireHttpAuth = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     if (!this.isAuthorizedToken(this.tokenFromRequest(request))) {
+      this.onFailure?.({
+        transport: "http",
+        path: redactedRequestPath(request.url),
+        remoteAddress: request.ip
+      });
       reply.code(401).send({ error: "unauthorized" });
     }
   };
@@ -29,6 +43,15 @@ export class OwnerTokenAuth {
       .filter((v): v is string => typeof v === "string" && v.length > 0)
       .map((v) => v.trim());
     return candidates.some((candidate) => this.isAuthorizedToken(candidate));
+  }
+}
+
+export function redactedRequestPath(value: string): string {
+  if (!value.startsWith("/")) return "/";
+  try {
+    return new URL(value, "http://127.0.0.1").pathname;
+  } catch {
+    return "/";
   }
 }
 

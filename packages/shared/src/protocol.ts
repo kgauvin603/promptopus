@@ -3,11 +3,10 @@ export const PROTOCOL_VERSION = 3 as const;
 export type AdapterKind = "mock" | "ssh-tmux-codex" | "local-pty" | "codex-app-server";
 
 export type SessionStatus =
-  | "creating"
   | "connecting"
   | "connected"
   | "detached"
-  | "recoverable"
+  | "stale"
   | "exited"
   | "error";
 

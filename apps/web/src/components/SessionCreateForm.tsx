@@ -48,24 +48,51 @@ export function SessionCreateForm({ hosts, disabled, onCreate }: Props) {
   };
 
   return (
-    <form className="session-form" onSubmit={submit}>
-      <label>
-        Host
-        <select value={selectedHost?.id ?? ""} onChange={(event) => onHostChange(event.target.value)} disabled={disabled || enabledHosts.length === 0}>
-          {enabledHosts.map((host) => (
-            <option key={host.id} value={host.id}>{host.label} ({host.adapter})</option>
-          ))}
-        </select>
-      </label>
-      <label>
-        CWD
-        <input value={cwd} onChange={(event) => setCwd(event.target.value)} disabled={disabled || !selectedHost} />
-      </label>
-      <label>
-        Name
-        <input value={name} onChange={(event) => setName(event.target.value)} placeholder="optional" disabled={disabled || !selectedHost} />
-      </label>
-      <button type="submit" disabled={disabled || !selectedHost}>Start session</button>
+    <form className="session-form" onSubmit={submit} aria-label="Start a Codex terminal session">
+      <div className="session-form-fields">
+        <label>
+          Host
+          <select
+            value={selectedHost?.id ?? ""}
+            onChange={(event) => onHostChange(event.target.value)}
+            disabled={disabled || enabledHosts.length === 0}
+            aria-describedby={selectedHost ? "selected-host-summary" : undefined}
+          >
+            {enabledHosts.map((host) => (
+              <option key={host.id} value={host.id}>{host.label} ({host.adapter})</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          CWD
+          <input
+            value={cwd}
+            onChange={(event) => setCwd(event.target.value)}
+            disabled={disabled || !selectedHost}
+            placeholder={selectedHost?.defaultCwd ?? "/absolute/project/path"}
+            aria-label="Working directory"
+          />
+        </label>
+        <label>
+          Name
+          <input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="optional"
+            disabled={disabled || !selectedHost}
+            aria-label="Optional session name"
+          />
+        </label>
+        <button type="submit" disabled={disabled || !selectedHost}>Start session</button>
+      </div>
+      {selectedHost ? (
+        <div id="selected-host-summary" className="host-summary">
+          <span>Default: <code>{selectedHost.defaultCwd}</code></span>
+          <span>Allowed: <code>{selectedHost.allowedCwds.join(", ")}</code></span>
+        </div>
+      ) : (
+        <div className="host-summary">No enabled hosts are available.</div>
+      )}
     </form>
   );
 }

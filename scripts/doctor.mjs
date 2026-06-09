@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-const root = process.cwd();
+const root = findRepoRoot(process.cwd());
 const checks = [];
 const hostsFile = resolveHostsFile();
 const hostInspection = inspectHostsFile(hostsFile);
@@ -33,6 +33,25 @@ function resolveHostsFile() {
   const match = fs.readFileSync(envPath, "utf8").match(/^CODEX_MUX_HOSTS_FILE=(.+)$/m);
   const configured = match?.[1]?.trim();
   return path.resolve(root, configured || "./config/hosts.local.json");
+}
+
+function findRepoRoot(start) {
+  let current = path.resolve(start);
+  while (true) {
+    const packageJsonPath = path.join(current, "package.json");
+    if (fs.existsSync(packageJsonPath)) {
+      try {
+        const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
+        if (packageJson?.name === "codex-mux") return current;
+      } catch {
+        // Keep walking upward.
+      }
+    }
+
+    const parent = path.dirname(current);
+    if (parent === current) return path.resolve(start);
+    current = parent;
+  }
 }
 
 function inspectHostsFile(file) {

@@ -37,13 +37,17 @@ test("mock session runs through the terminal WebSocket", async () => {
     CODEX_MUX_OWNER_TOKEN: token,
     CODEX_MUX_HOSTS_FILE: hostsFile,
     CODEX_MUX_AUDIT_LOG: "audit/audit.jsonl",
-    CODEX_MUX_DB_FILE: ".local/codex-mux.sqlite",
+    CODEX_MUX_DB_FILE: ".local/state/codex-mux.sqlite",
     CODEX_MUX_SSH_BATCH_MODE: "true",
     CODEX_MUX_ALLOW_NON_LOOPBACK: "false",
+    CODEX_MUX_ENABLE_APP_SERVER: "false",
     CODEX_MUX_MAX_SESSIONS: 8,
+    CODEX_MUX_MAX_SESSIONS_PER_HOST: 4,
+    CODEX_MUX_IDLE_TIMEOUT_MS: 0,
     CODEX_MUX_MAX_INPUT_BYTES: 16_384,
     sshBatchMode: true,
     allowNonLoopbackBind: false,
+    enableAppServer: false,
     repoRoot
   };
 
@@ -54,6 +58,24 @@ test("mock session runs through the terminal WebSocket", async () => {
     const address = app.server.address();
     assert.equal(typeof address, "object");
     assert.ok(address);
+
+    const unauthorizedDiagnostics = await fetch(`http://127.0.0.1:${address.port}/api/hosts/mock-local/test`);
+    assert.equal(unauthorizedDiagnostics.status, 401);
+
+    const diagnostics = await fetch(`http://127.0.0.1:${address.port}/api/hosts/mock-local/test`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(diagnostics.status, 200);
+    const diagnosticsBody = await diagnostics.json() as {
+      ok: boolean;
+      hostId: string;
+      adapter: string;
+      checks: Array<{ name: string; ok: boolean; message: string }>;
+    };
+    assert.equal(diagnosticsBody.ok, true);
+    assert.equal(diagnosticsBody.hostId, "mock-local");
+    assert.equal(diagnosticsBody.adapter, "mock");
+    assert.equal(diagnosticsBody.checks.some((check) => check.name === "ssh-connect" && check.message.includes("SSH checks skipped")), true);
 
     const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/terminal`, ["codex-mux", ownerTokenSubprotocol(token)], {
       headers: { Origin: "http://127.0.0.1:5174" }

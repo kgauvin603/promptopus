@@ -9,6 +9,8 @@ import {
   canTerminateSession,
   DEFAULT_TERMINAL_SIZE,
   emptyPausedOutputBuffer,
+  formatSessionTimestamp,
+  sessionInfoText,
   terminalSizeOrDefault,
   terminalSizesEqual,
   validTerminalSizeOrNull,
@@ -53,12 +55,14 @@ export function TerminalPane(props: Props) {
   const lastSentSizeRef = useRef<TerminalSize | null>(null);
   const openFrameRef = useRef<number | null>(null);
   const resizeFrameRef = useRef<number | null>(null);
+  const copyStatusTimerRef = useRef<number | null>(null);
   const subscribeOutputRef = useRef(props.subscribeOutput);
   const [attached, setAttached] = useState(false);
   const [terminalReady, setTerminalReady] = useState(false);
   const [paused, setPaused] = useState(false);
   const [pausedOutput, setPausedOutput] = useState<PausedOutputBuffer>(() => emptyPausedOutputBuffer());
   const [confirmTerminate, setConfirmTerminate] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   latestRef.current = {
     sessionId: props.session.id,
@@ -154,6 +158,24 @@ export function TerminalPane(props: Props) {
     resetPausedOutput();
   }, [resetPausedOutput]);
 
+  const setTemporaryCopyStatus = useCallback((nextStatus: "copied" | "failed") => {
+    if (copyStatusTimerRef.current !== null) window.clearTimeout(copyStatusTimerRef.current);
+    setCopyStatus(nextStatus);
+    copyStatusTimerRef.current = window.setTimeout(() => {
+      copyStatusTimerRef.current = null;
+      setCopyStatus("idle");
+    }, 2_500);
+  }, []);
+
+  const copySessionInfo = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(sessionInfoText(props.session));
+      setTemporaryCopyStatus("copied");
+    } catch {
+      setTemporaryCopyStatus("failed");
+    }
+  }, [props.session, setTemporaryCopyStatus]);
+
   useEffect(() => {
     if (!containerRef.current || terminalRef.current) return;
     const container = containerRef.current;
@@ -220,6 +242,10 @@ export function TerminalPane(props: Props) {
       terminalRef.current = null;
       fitAddonRef.current = null;
       terminalReadyRef.current = false;
+      if (copyStatusTimerRef.current !== null) {
+        window.clearTimeout(copyStatusTimerRef.current);
+        copyStatusTimerRef.current = null;
+      }
     };
   }, [fitTerminal, scheduleResize]);
 
@@ -233,6 +259,7 @@ export function TerminalPane(props: Props) {
     setAttachedState(false);
     setPaused(false);
     setConfirmTerminate(false);
+    setCopyStatus("idle");
     resetPausedOutput();
   }, [props.session.id, resetPausedOutput, setAttachedState]);
 
@@ -298,6 +325,11 @@ export function TerminalPane(props: Props) {
   const terminalLabel = `Terminal output for ${props.session.name}`;
   const cardClass = ["terminal-card", props.focused ? "focused" : "", props.fullscreen ? "fullscreen" : ""].join(" ");
   const localStatus = props.connected ? (attached ? "attached" : "detached") : "offline";
+  const copyStatusMessage = copyStatus === "copied"
+    ? "Session info copied"
+    : copyStatus === "failed"
+      ? "Copy failed; clipboard permission was not available"
+      : null;
 
   const pausedSummary = pausedOutput.chunks.length > 0
     ? `${pausedOutput.chunks.length} buffered${pausedOutput.droppedChunks > 0 ? `, ${pausedOutput.droppedChunks} dropped` : ""}`
@@ -309,16 +341,35 @@ export function TerminalPane(props: Props) {
       onMouseDown={handlePaneMouseDown}
       onFocusCapture={props.onFocus}
       aria-labelledby={paneTitleId}
+      aria-keyshortcuts={props.fullscreen ? "Escape" : undefined}
       tabIndex={0}
     >
       <header className="terminal-card-header">
-        <div>
+        <div className="terminal-title-block">
           <strong id={paneTitleId}>{props.session.name}</strong>
-          <span>{props.session.hostLabel} · {props.session.cwd}</span>
+          <span className="terminal-subtitle">{props.session.hostLabel}</span>
+          <dl className="terminal-meta" aria-label={`Session details for ${props.session.name}`}>
+            <div>
+              <dt>CWD</dt>
+              <dd title={props.session.cwd}>{props.session.cwd}</dd>
+            </div>
+            <div>
+              <dt>tmux</dt>
+              <dd title={props.session.tmuxName}>{props.session.tmuxName}</dd>
+            </div>
+            <div>
+              <dt>Created</dt>
+              <dd>{formatSessionTimestamp(props.session.createdAt)}</dd>
+            </div>
+            <div>
+              <dt>Updated</dt>
+              <dd>{formatSessionTimestamp(props.session.updatedAt)}</dd>
+            </div>
+          </dl>
         </div>
         <div className="terminal-actions">
-          <span className={`status status-${props.session.status}`} aria-live="polite">{props.session.status}</span>
-          <span className={`status local-status ${attached ? "status-attached" : "status-detached"}`}>{localStatus}</span>
+          <span className={`status status-${props.session.status}`} aria-live="polite">Session: {props.session.status}</span>
+          <span className={`status local-status ${attached ? "status-attached" : "status-detached"}`}>Pane: {localStatus}</span>
           <button
             type="button"
             onClick={attached ? detachPane : attachPane}
@@ -338,13 +389,16 @@ export function TerminalPane(props: Props) {
           <button type="button" onClick={clearTerminal} aria-label={`Clear terminal for ${props.session.name}`}>
             Clear
           </button>
+          <button type="button" onClick={copySessionInfo} aria-label={`Copy session info for ${props.session.name}`}>
+            Copy info
+          </button>
           <button
             type="button"
             onClick={props.onToggleFullscreen}
             aria-pressed={props.fullscreen}
             aria-label={`${props.fullscreen ? "Exit fullscreen" : "Enter fullscreen"} for ${props.session.name}`}
           >
-            {props.fullscreen ? "Grid" : "Full"}
+            {props.fullscreen ? "Exit full" : "Fullscreen"}
           </button>
           {confirmTerminate ? (
             <>
@@ -368,7 +422,8 @@ export function TerminalPane(props: Props) {
           )}
         </div>
       </header>
-      <div className={`terminal-notices ${paused || props.session.errorMessage ? "" : "empty"}`}>
+      <div className={`terminal-notices ${paused || props.session.errorMessage || copyStatusMessage ? "" : "empty"}`}>
+        {copyStatusMessage ? <div className={`terminal-notice ${copyStatus === "failed" ? "error" : "success"}`} role="status">{copyStatusMessage}</div> : null}
         {paused ? <div className="terminal-notice" role="status">Rendering paused · {pausedSummary}</div> : null}
         {props.session.errorMessage ? <div className="terminal-notice error" role="alert">{props.session.errorMessage}</div> : null}
       </div>

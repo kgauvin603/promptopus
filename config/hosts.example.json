@@ -8,7 +8,8 @@
       "allowedCwds": ["/tmp"],
       "codexCommand": "codex",
       "enabled": true,
-      "adapter": "mock"
+      "adapter": "mock",
+      "tmuxPrefix": "codex-mux"
     },
     {
       "id": "devbox",
@@ -18,7 +19,8 @@
       "allowedCwds": ["/home/you/projects"],
       "codexCommand": "codex",
       "enabled": false,
-      "adapter": "ssh-tmux-codex"
+      "adapter": "ssh-tmux-codex",
+      "tmuxPrefix": "codex-mux"
     }
   ]
 }

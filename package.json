@@ -11,9 +11,15 @@
   "scripts": {
     "init:local": "node scripts/init-local.mjs",
     "doctor": "node scripts/doctor.mjs",
+    "smoke": "node scripts/smoke-prod.mjs",
+    "sessions": "node scripts/session-state.mjs",
     "dev": "npm run build -w @codex-mux/shared && concurrently -n shared,server,web -c auto \"npm run build:watch -w @codex-mux/shared\" \"npm run dev -w @codex-mux/server\" \"npm run dev -w @codex-mux/web\"",
     "build": "npm run build -w @codex-mux/shared && npm run build -w @codex-mux/server && npm run build -w @codex-mux/web",
     "typecheck": "npm run typecheck --workspaces --if-present",
+    "start": "npm run start:prod",
+    "start:prod": "NODE_ENV=production npm run start -w @codex-mux/server",
+    "launch-agent:install": "node scripts/install-launch-agent.mjs",
+    "launch-agent:uninstall": "node scripts/uninstall-launch-agent.mjs",
     "lint": "npm run lint --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "clean": "find . -name dist -type d -prune -exec rm -rf {} +"

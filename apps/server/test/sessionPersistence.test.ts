@@ -15,7 +15,7 @@ test("session metadata and audit events persist in the local SQLite store", asyn
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-persistence-test-"));
 
   try {
-    const store = new SessionStore("./.local/codex-mux.sqlite", repoRoot);
+    const store = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
     const summary: SessionSummary = {
       id: "session-1",
       name: "Recovered Dev",
@@ -37,28 +37,31 @@ test("session metadata and audit events persist in the local SQLite store", asyn
       sessionId: summary.id,
       hostId: summary.hostId,
       cwd: summary.cwd,
+      adapter: summary.adapter,
+      result: "success",
       metadata: { tmuxName: summary.tmuxName }
     });
     store.close();
 
-    const reopened = new SessionStore("./.local/codex-mux.sqlite", repoRoot);
-    const recoverable = reopened.listRecoverableSessions();
+    const reopened = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
+    const stale = reopened.listStaleSessions();
     reopened.close();
 
-    const db = new DatabaseConstructor(path.join(repoRoot, ".local", "codex-mux.sqlite"), { readonly: true });
+    const db = new DatabaseConstructor(path.join(repoRoot, ".local", "state", "codex-mux.sqlite"), { readonly: true });
     const auditCount = db.prepare<[string, string], { count: number }>(
       "SELECT COUNT(*) AS count FROM audit_events WHERE session_id = ? AND type = ?"
     ).get(summary.id, "session.created")?.count;
     db.close();
 
-    assert.equal(recoverable.length, 1);
+    assert.equal(stale.length, 1);
     assert.equal(auditCount, 1);
-    assert.deepEqual(recoverable[0], {
+    assert.deepEqual(stale[0], {
       id: "session-1",
       name: "Recovered Dev",
       hostId: "devbox",
       cwd: "/home/you/projects/app",
       tmuxName: "codex-mux-devbox-session-1",
+      adapter: "ssh-tmux-codex",
       status: "detached",
       createdAt: "2026-06-07T10:00:00.000Z",
       updatedAt: "2026-06-07T10:01:00.000Z",
@@ -92,7 +95,7 @@ test("restored sessions reattach only after host and cwd allowlist validation", 
       ]
     }));
 
-    const store = new SessionStore("./.local/codex-mux.sqlite", repoRoot);
+    const store = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
     store.upsertSession({
       id: "session-1",
       name: "Recovered Dev",
@@ -113,6 +116,8 @@ test("restored sessions reattach only after host and cwd allowlist validation", 
       sessionStore: store,
       sshBatchMode: true,
       maxSessions: 8,
+      maxSessionsPerHost: 4,
+      idleTimeoutMs: 0,
       processFactory: (input) => {
         captured.push(input);
         return new FakeTerminalProcess();
@@ -120,9 +125,9 @@ test("restored sessions reattach only after host and cwd allowlist validation", 
     });
 
     assert.equal(manager.list().length, 1);
-    assert.equal(manager.list()[0]?.status, "recoverable");
+    assert.equal(manager.list()[0]?.status, "stale");
     manager.detachSender(() => undefined);
-    assert.equal(manager.list()[0]?.status, "recoverable");
+    assert.equal(manager.list()[0]?.status, "stale");
 
     const attached = manager.attach("session-1", () => undefined, { cols: 120, rows: 32 });
     assert.equal(attached.status, "connected");
@@ -159,7 +164,7 @@ test("manager close disposes local ssh processes without marking remote tmux ses
       ]
     }));
 
-    const store = new SessionStore("./.local/codex-mux.sqlite", repoRoot);
+    const store = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
     const auditLog = new AuditLog("./.local/audit/audit.jsonl", repoRoot, store);
     const manager = new SessionManager({
       hostRegistry: HostRegistry.load(hostsFile, repoRoot),
@@ -167,6 +172,8 @@ test("manager close disposes local ssh processes without marking remote tmux ses
       sessionStore: store,
       sshBatchMode: true,
       maxSessions: 8,
+      maxSessionsPerHost: 4,
+      idleTimeoutMs: 0,
       processFactory: () => {
         process = new FakeTerminalProcess();
         return process;
@@ -187,10 +194,10 @@ test("manager close disposes local ssh processes without marking remote tmux ses
     assert.equal(process.killed, false);
     assert.equal(manager.list()[0]?.status, "detached");
 
-    const recoverable = store.listRecoverableSessions();
-    assert.equal(recoverable.length, 1);
-    assert.equal(recoverable[0]?.id, session.id);
-    assert.equal(recoverable[0]?.status, "detached");
+    const stale = store.listStaleSessions();
+    assert.equal(stale.length, 1);
+    assert.equal(stale[0]?.id, session.id);
+    assert.equal(stale[0]?.status, "detached");
     store.close();
   } finally {
     await rm(repoRoot, { recursive: true, force: true });
