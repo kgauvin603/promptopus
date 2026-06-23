@@ -1,0 +1,253 @@
+import { spawn as spawnProcess } from "node:child_process";
+import type { ResumeStrategy } from "@codex-mux/shared/protocol";
+import type { HostConfig } from "../../config/hostRegistry.js";
+import { normalizeLocalPath, parseCodexCommand, sanitizeTmuxName, shellQuote } from "../../utils/safeNames.js";
+import { parseSafeResumeArg } from "../codexResume.js";
+import type { TerminalExit, TerminalProcess } from "../TerminalProcess.js";
+import type { CodexResumeLaunch, SshTmuxStartMode } from "./SshTmuxCodexAdapter.js";
+
+type SaveCloseCommand = "/quit" | "/exit";
+
+interface NodePtyModule {
+  spawn(file: string, args: string[], options: {
+    name?: string;
+    cols?: number;
+    rows?: number;
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+  }): {
+    write(data: string): void;
+    resize(cols: number, rows: number): void;
+    kill(signal?: string): void;
+    onData(callback: (data: string) => void): void;
+    onExit(callback: (event: { exitCode: number; signal?: number | string }) => void): void;
+    pid: number;
+  };
+}
+
+interface RuntimeTerminalProcess {
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  kill(signal?: string): void;
+  onData(callback: (data: string) => void): void;
+  onExit(callback: (event: { exitCode: number; signal?: number | string }) => void): void;
+}
+
+export interface LocalTmuxCodexOptions {
+  host: HostConfig;
+  cwd: string;
+  tmuxName: string;
+  cols: number;
+  rows: number;
+  mode: SshTmuxStartMode;
+  resume?: CodexResumeLaunch;
+}
+
+export class LocalTmuxCodexProcess implements TerminalProcess {
+  private readonly dataCallbacks = new Set<(data: string) => void>();
+  private readonly exitCallbacks = new Set<(exit: TerminalExit) => void>();
+  private terminalProcess: RuntimeTerminalProcess | undefined;
+  private bufferedWrites: string[] = [];
+  private pendingResize: { cols: number; rows: number } | undefined;
+  private lastSize: { cols: number; rows: number };
+  private closed = false;
+
+  constructor(private readonly options: LocalTmuxCodexOptions) {
+    this.lastSize = { cols: options.cols, rows: options.rows };
+    void this.start();
+  }
+
+  write(data: string): void {
+    if (this.closed) return;
+    if (!this.terminalProcess) {
+      this.bufferedWrites.push(data);
+      return;
+    }
+    this.terminalProcess.write(data);
+  }
+
+  resize(cols: number, rows: number): void {
+    if (this.closed) return;
+    if (!isSupportedTerminalSize(cols, rows)) return;
+    if (this.lastSize.cols === cols && this.lastSize.rows === rows) return;
+    this.lastSize = { cols, rows };
+    if (!this.terminalProcess) {
+      this.pendingResize = { cols, rows };
+      return;
+    }
+    this.terminalProcess.resize(cols, rows);
+  }
+
+  dispose(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.terminalProcess?.kill();
+  }
+
+  kill(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.runLocalTmuxCommand(buildLocalTmuxKillArgs(this.options.tmuxName), { emitErrors: true });
+    this.terminalProcess?.kill();
+  }
+
+  async sendSaveCloseCommand(command: SaveCloseCommand): Promise<boolean> {
+    if (this.closed) return false;
+    return this.runLocalTmuxCommand(buildLocalTmuxSendKeysArgs(this.options.tmuxName, command));
+  }
+
+  async isSessionRunning(): Promise<boolean> {
+    if (this.closed) return false;
+    return this.runLocalTmuxCommand(buildLocalTmuxHasSessionArgs(this.options.tmuxName));
+  }
+
+  onData(callback: (data: string) => void): void {
+    this.dataCallbacks.add(callback);
+  }
+
+  onExit(callback: (exit: TerminalExit) => void): void {
+    this.exitCallbacks.add(callback);
+  }
+
+  private async start(): Promise<void> {
+    try {
+      const nodePty = (await import("node-pty")) as unknown as NodePtyModule;
+      const launchOptions: Parameters<typeof buildLocalTmuxCodexArgs>[0] = {
+        cwd: this.options.cwd,
+        tmuxName: this.options.tmuxName,
+        codexCommand: this.options.host.codexCommand,
+        mode: this.options.mode
+      };
+      if (this.options.resume) launchOptions.resume = this.options.resume;
+      const args = buildLocalTmuxCodexArgs(launchOptions);
+      const launchSize = this.consumePendingResize() ?? { cols: this.options.cols, rows: this.options.rows };
+      this.emit(`\x1b[90mlocal tmux: tmux ${args.join(" ")}\x1b[0m\r\n`);
+      if (this.closed) return;
+      this.terminalProcess = nodePty.spawn("tmux", args, {
+        name: "xterm-256color",
+        cols: launchSize.cols,
+        rows: launchSize.rows,
+        cwd: normalizeLocalPath(this.options.cwd),
+        env: { ...process.env, TERM: "xterm-256color" }
+      });
+      this.terminalProcess.onData((data) => this.emit(data));
+      this.terminalProcess.onExit((event) => {
+        this.closed = true;
+        const signal = event.signal == null ? null : String(event.signal);
+        for (const callback of this.exitCallbacks) callback({ exitCode: event.exitCode, signal });
+      });
+      this.applyPendingResize();
+      for (const data of this.bufferedWrites) this.terminalProcess.write(data);
+      this.bufferedWrites = [];
+    } catch (error) {
+      this.emit(`\r\n\x1b[31mfailed to start local tmux Codex adapter: ${safeLocalStartupError(error)}\x1b[0m\r\n`);
+      for (const callback of this.exitCallbacks) callback({ exitCode: 1, signal: null });
+    }
+  }
+
+  private emit(data: string): void {
+    for (const callback of this.dataCallbacks) callback(data);
+  }
+
+  private consumePendingResize(): { cols: number; rows: number } | undefined {
+    const pendingResize = this.pendingResize;
+    this.pendingResize = undefined;
+    return pendingResize;
+  }
+
+  private applyPendingResize(): void {
+    const pendingResize = this.consumePendingResize();
+    if (!pendingResize || !this.terminalProcess) return;
+    this.terminalProcess.resize(pendingResize.cols, pendingResize.rows);
+  }
+
+  private runLocalTmuxCommand(args: string[], options: { emitErrors?: boolean } = {}): Promise<boolean> {
+    return new Promise((resolve) => {
+      const child = spawnProcess("tmux", args, {
+        cwd: normalizeLocalPath(this.options.cwd),
+        env: { ...process.env, TERM: "xterm-256color" },
+        stdio: ["ignore", options.emitErrors ? "pipe" : "ignore", options.emitErrors ? "pipe" : "ignore"]
+      });
+      if (options.emitErrors) {
+        child.stdout?.setEncoding("utf8");
+        child.stderr?.setEncoding("utf8");
+        child.stdout?.on("data", (data: string) => this.emit(data));
+        child.stderr?.on("data", (data: string) => this.emit(data));
+      }
+      const timeout = setTimeout(() => {
+        child.kill();
+        resolve(false);
+      }, 10_000);
+      timeout.unref();
+      child.on("error", (error) => {
+        clearTimeout(timeout);
+        if (options.emitErrors) this.emit(`\r\n\x1b[31mlocal tmux control failed: ${safeLocalStartupError(error)}\x1b[0m\r\n`);
+        resolve(false);
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timeout);
+        resolve(code === 0);
+      });
+    });
+  }
+}
+
+export function buildLocalTmuxCodexArgs(options: {
+  cwd: string;
+  tmuxName: string;
+  codexCommand: string;
+  mode: SshTmuxStartMode;
+  resume?: CodexResumeLaunch;
+}): string[] {
+  const safeTmuxName = sanitizeTmuxName(options.tmuxName);
+  if (options.mode === "attach-existing") return ["attach-session", "-t", safeTmuxName];
+  return ["new-session", "-A", "-s", safeTmuxName, buildLocalCodexShellCommand(options.cwd, options.codexCommand, options.resume)];
+}
+
+export function buildLocalTmuxSendKeysArgs(tmuxName: string, command: SaveCloseCommand): string[] {
+  if (command !== "/quit" && command !== "/exit") throw new Error("Unsupported Codex exit command");
+  return ["send-keys", "-t", sanitizeTmuxName(tmuxName), "C-u", command, "Enter"];
+}
+
+export function buildLocalTmuxHasSessionArgs(tmuxName: string): string[] {
+  return ["has-session", "-t", sanitizeTmuxName(tmuxName)];
+}
+
+export function buildLocalTmuxKillArgs(tmuxName: string): string[] {
+  return ["kill-session", "-t", sanitizeTmuxName(tmuxName)];
+}
+
+export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, resume?: CodexResumeLaunch): string {
+  const normalizedCwd = normalizeLocalPath(cwd);
+  const codexArgv = parseCodexCommand(codexCommand);
+  if (resume?.strategy === "session-id") {
+    const parsed = parseSafeResumeArg(resume.resumeArg);
+    if (!parsed) throw new Error("Unsafe Codex resume arg");
+    codexArgv.push("resume", parsed.resumeArg);
+  } else if (resume?.strategy === "last-in-cwd") {
+    codexArgv.push("resume", "--last");
+  }
+  return `cd ${shellQuote(normalizedCwd)} && exec ${codexArgv.map((part) => shellQuote(part)).join(" ")}`;
+}
+
+function safeLocalStartupError(error: unknown): string {
+  const candidate = error as Partial<NodeJS.ErrnoException>;
+  if (candidate.code === "ENOENT") return "local tmux executable was not found; install tmux on this Mac";
+  if (candidate.code === "EACCES") return "local tmux executable could not be launched due to permissions";
+  const message = error instanceof Error ? error.message : String(error);
+  if (/Cannot find (?:module|package) ['"]node-pty['"]/i.test(message)) {
+    return "production local sessions require node-pty; run npm rebuild node-pty";
+  }
+  return message;
+}
+
+function isSupportedTerminalSize(cols: number, rows: number): boolean {
+  return (
+    Number.isInteger(cols) &&
+    Number.isInteger(rows) &&
+    cols >= 20 &&
+    cols <= 500 &&
+    rows >= 5 &&
+    rows <= 200
+  );
+}

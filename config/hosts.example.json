@@ -1,17 +1,6 @@
 {
   "hosts": [
     {
-      "id": "mock-local",
-      "label": "Mock Local Session",
-      "sshAlias": "mock",
-      "defaultCwd": "/tmp",
-      "allowedCwds": ["/tmp"],
-      "codexCommand": "codex",
-      "enabled": true,
-      "adapter": "mock",
-      "tmuxPrefix": "codex-mux"
-    },
-    {
       "id": "devbox",
       "label": "Example SSH Dev Box",
       "sshAlias": "devbox",
@@ -21,6 +10,34 @@
       "enabled": false,
       "adapter": "ssh-tmux-codex",
       "tmuxPrefix": "codex-mux"
+    },
+    {
+      "id": "oci-codex-structured",
+      "label": "OCI Codex Host via Managed Key",
+      "adapter": "ssh-tmux-codex",
+      "enabled": false,
+      "ssh": {
+        "host": "203.0.113.10",
+        "port": 22,
+        "user": "opc",
+        "identityKeyId": "oci-key-2026-01-02"
+      },
+      "defaultCwd": "/home/opc",
+      "allowedCwds": ["/home/opc", "/home/opc/projects"],
+      "codexCommand": "codex",
+      "tmuxPrefix": "codex-mux"
+    },
+    {
+      "id": "local-codex-mux",
+      "label": "Local codex-mux Project",
+      "adapter": "local-tmux-codex",
+      "defaultCwd": "/Users/you/Projects/codex-mux",
+      "allowedCwds": [
+        "/Users/you/Projects/codex-mux"
+      ],
+      "codexCommand": "codex",
+      "tmuxPrefix": "codex-mux-local",
+      "enabled": false
     }
   ]
 }

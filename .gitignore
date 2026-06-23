@@ -5,12 +5,18 @@ node_modules/
 dist/
 .vite/
 coverage/
+*.tsbuildinfo
 
 # Local secrets and runtime state
 .env
 .env.local
 .local/
 config/hosts.local.json
+config/ssh-keys.local.json
+*.key
+*.pem
+id_rsa
+id_ed25519
 
 # OS/editor
 .DS_Store

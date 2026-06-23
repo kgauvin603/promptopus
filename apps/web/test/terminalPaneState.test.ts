@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   appendPausedOutput,
@@ -13,6 +16,14 @@ import {
   terminalSizesEqual,
   validTerminalSizeOrNull
 } from "../src/components/terminalPaneState.js";
+import {
+  isAtLiveSessionLimit,
+  isLiveWorkbenchSession,
+  isWorkbenchPanelStorageKey,
+  liveWorkbenchSessionCount,
+  maxLiveSessionsMessage,
+  workbenchPanelStorageKey
+} from "../src/components/workbenchState.js";
 
 test("selectFocusedSessionId preserves focus when the session still exists", () => {
   assert.equal(selectFocusedSessionId("s2", ["s1", "s2", "s3"]), "s2");
@@ -38,6 +49,9 @@ test("terminal sizing helpers enforce production bounds and fallback defaults", 
   assert.deepEqual(validTerminalSizeOrNull({ cols: 20, rows: 5 }), { cols: 20, rows: 5 });
   assert.deepEqual(validTerminalSizeOrNull({ cols: 500, rows: 200 }), { cols: 500, rows: 200 });
   assert.equal(validTerminalSizeOrNull({ cols: 19, rows: 24 }), null);
+  assert.equal(validTerminalSizeOrNull({ cols: 120, rows: 4 }), null);
+  assert.equal(validTerminalSizeOrNull({ cols: 501, rows: 32 }), null);
+  assert.equal(validTerminalSizeOrNull({ cols: 120, rows: 201 }), null);
   assert.equal(validTerminalSizeOrNull({ cols: 120.5, rows: 32 }), null);
   assert.deepEqual(terminalSizeOrDefault({ cols: 0, rows: 0 }), DEFAULT_TERMINAL_SIZE);
   assert.equal(terminalSizesEqual({ cols: 120, rows: 32 }, { cols: 120, rows: 32 }), true);
@@ -48,6 +62,7 @@ test("attach and terminate eligibility follow session status and socket state", 
   assert.equal(canAttachSession("connected", true), true);
   assert.equal(canAttachSession("detached", true), true);
   assert.equal(canAttachSession("stale", true), true);
+  assert.equal(canAttachSession("error", true), false);
   assert.equal(canAttachSession("exited", true), false);
   assert.equal(canAttachSession("connected", false), false);
 
@@ -58,6 +73,41 @@ test("attach and terminate eligibility follow session status and socket state", 
   assert.equal(canTerminateSession("error"), true);
   assert.equal(canTerminateSession("stale"), false);
   assert.equal(canTerminateSession("exited"), false);
+});
+
+test("workbench live session counting enforces the four-session UI cap", () => {
+  const sessions = [
+    { status: "connecting" as const },
+    { status: "connected" as const },
+    { status: "saving-resume" as const },
+    { status: "detached" as const },
+    { status: "stale" as const },
+    { status: "error" as const },
+    { status: "exited" as const },
+    { status: "deleted" as const }
+  ];
+
+  assert.equal(liveWorkbenchSessionCount(sessions), 4);
+  assert.equal(isLiveWorkbenchSession({ status: "stale" }), false);
+  assert.equal(isAtLiveSessionLimit(4, 4), true);
+  assert.equal(isAtLiveSessionLimit(3, 4), false);
+  assert.equal(maxLiveSessionsMessage(4), "Maximum 4 live terminal sessions. Save & close, delete, or kill a session before starting another.");
+});
+
+test("workbench localStorage keys are limited to UI panel preferences", () => {
+  const key = workbenchPanelStorageKey("start-session");
+  assert.equal(key, "codex-mux.ui.panel.start-session.open");
+  assert.equal(isWorkbenchPanelStorageKey(key), true);
+  assert.equal(isWorkbenchPanelStorageKey("codex-mux.owner-token"), false);
+  assert.equal(isWorkbenchPanelStorageKey("codex-mux.private-key"), false);
+});
+
+test("App source renders the terminal grid before setup panels", () => {
+  const appSource = readFileSync(fileURLToPath(new URL("../src/App.tsx", import.meta.url)), "utf8");
+  assert.ok(appSource.indexOf("<TerminalGrid") > -1);
+  assert.ok(appSource.indexOf("<SessionCreateForm") > -1);
+  assert.ok(appSource.indexOf("<TerminalGrid") < appSource.indexOf("<SessionCreateForm"));
+  assert.doesNotMatch(appSource, /Mock session|Mock Local|UI smoke test/);
 });
 
 test("session info text includes copyable production identifiers", () => {
@@ -82,3 +132,36 @@ test("session info text includes copyable production identifiers", () => {
   assert.match(text, /Status: stale/);
   assert.match(text, /Last error: Attach to reconnect/);
 });
+
+test("web source does not use page-level auto-scroll APIs for terminal output", () => {
+  const sourceRoot = fileURLToPath(new URL("../src", import.meta.url));
+  const bannedPatterns = [
+    /window\.scrollTo/,
+    /scrollIntoView/,
+    /document\.body\.scrollTop/,
+    /document\.documentElement\.scrollTop/,
+    /autoScroll/,
+    /floating/
+  ];
+
+  for (const file of listSourceFiles(sourceRoot)) {
+    const source = readFileSync(file, "utf8");
+    for (const pattern of bannedPatterns) {
+      assert.doesNotMatch(source, pattern, `${path.relative(sourceRoot, file)} contains ${pattern}`);
+    }
+  }
+});
+
+function listSourceFiles(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const fullPath = path.join(dir, entry);
+    const stats = statSync(fullPath);
+    if (stats.isDirectory()) {
+      files.push(...listSourceFiles(fullPath));
+    } else if (/\.(css|tsx?|jsx?)$/.test(entry)) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}

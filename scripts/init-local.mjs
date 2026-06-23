@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const root = findRepoRoot(process.cwd());
 const envPath = path.join(root, ".env.local");
 const hostsPath = path.join(root, "config", "hosts.local.json");
 const hostsExample = path.join(root, "config", "hosts.example.json");
-const localDirs = [".local", ".local/audit", ".local/logs", ".local/state"];
+const keysPath = path.join(root, "config", "ssh-keys.local.json");
+const keysExample = path.join(root, "config", "ssh-keys.example.json");
+const localDirs = [".local", ".local/audit", ".local/logs", ".local/runtime", ".local/state", ".local/ssh-keys"];
+const defaultProjectsRoot = path.join(os.homedir(), "Projects");
 
 for (const dir of localDirs) fs.mkdirSync(path.join(root, dir), { recursive: true, mode: 0o700 });
 
@@ -24,14 +28,20 @@ if (!fs.existsSync(envPath)) {
     "CODEX_MUX_PUBLIC_ORIGIN=http://127.0.0.1:4321",
     `CODEX_MUX_OWNER_TOKEN=${token}`,
     "CODEX_MUX_HOSTS_FILE=./config/hosts.local.json",
+    "CODEX_MUX_SSH_KEYS_FILE=./config/ssh-keys.local.json",
+    `CODEX_MUX_LOCAL_PROJECT_ROOTS=${defaultProjectsRoot}`,
     "CODEX_MUX_AUDIT_LOG=./.local/audit/audit.jsonl",
     "CODEX_MUX_DB_FILE=./.local/state/codex-mux.sqlite",
     "CODEX_MUX_SSH_BATCH_MODE=true",
+    "CODEX_MUX_ALLOW_PIPED_SSH_FALLBACK=false",
     "CODEX_MUX_ALLOW_NON_LOOPBACK=false",
     "CODEX_MUX_ENABLE_APP_SERVER=false",
+    "CODEX_MUX_ENABLE_MOCK_HOST=false",
+    "CODEX_MUX_MAX_LIVE_SESSIONS=4",
     "CODEX_MUX_MAX_SESSIONS=8",
     "CODEX_MUX_MAX_SESSIONS_PER_HOST=4",
     "CODEX_MUX_IDLE_TIMEOUT_MS=7200000",
+    "CODEX_MUX_SAVE_CLOSE_TIMEOUT_MS=30000",
     "CODEX_MUX_MAX_INPUT_BYTES=16384",
     "NODE_ENV=development",
     ""
@@ -42,6 +52,11 @@ if (!fs.existsSync(envPath)) {
 if (!fs.existsSync(hostsPath)) {
   fs.copyFileSync(hostsExample, hostsPath);
   fs.chmodSync(hostsPath, 0o600);
+}
+
+if (!fs.existsSync(keysPath)) {
+  fs.copyFileSync(keysExample, keysPath);
+  fs.chmodSync(keysPath, 0o600);
 }
 
 console.log("codex-mux local files are ready.");

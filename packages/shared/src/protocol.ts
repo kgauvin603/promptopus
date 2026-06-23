@@ -1,14 +1,80 @@
-export const PROTOCOL_VERSION = 3 as const;
+export const PROTOCOL_VERSION = 4 as const;
 
-export type AdapterKind = "mock" | "ssh-tmux-codex" | "local-pty" | "codex-app-server";
+export type AdapterKind = "mock" | "ssh-tmux-codex" | "local-tmux-codex" | "local-pty" | "codex-app-server";
+
+export type HostDiagnosticCheckName = "host-config" | "key" | "ssh-connect" | "tmux" | "codex" | "cwd";
+
+export type HostDiagnosticStatus = "pass" | "fail" | "skipped";
+
+export type HostDiagnosticCategory =
+  | "network-timeout"
+  | "connection-refused"
+  | "host-key-verification"
+  | "auth-failed"
+  | "key-permission"
+  | "ssh-binary-missing"
+  | "remote-tmux-missing"
+  | "remote-codex-missing"
+  | "remote-cwd-missing"
+  | "unknown";
+
+export interface HostDiagnosticCheck {
+  name: HostDiagnosticCheckName;
+  ok: boolean;
+  status: HostDiagnosticStatus;
+  category: HostDiagnosticCategory;
+  message: string;
+  remediation: string;
+}
+
+export interface HostDiagnosticResult {
+  hostId: string;
+  adapter: AdapterKind;
+  cwd: string;
+  ok: boolean;
+  checks: HostDiagnosticCheck[];
+}
 
 export type SessionStatus =
   | "connecting"
   | "connected"
+  | "saving-resume"
   | "detached"
   | "stale"
   | "exited"
-  | "error";
+  | "error"
+  | "deleted";
+
+export type ResumeMemoryStatus = "available" | "not-captured" | "forgotten";
+
+export type SessionResumeStatus = "none" | "available" | "saving" | "not-captured";
+
+export type ResumeStrategy = "session-id" | "last-in-cwd" | "unavailable";
+
+export type ResumeMemorySource = "captured" | "external-import" | "manual-ui" | "manual-cli";
+
+export interface CodexResumeMemory {
+  id: string;
+  hostId: string;
+  cwd: string;
+  sessionName: string;
+  strategy: ResumeStrategy;
+  resumeArg?: string;
+  resumeArgPreview?: string;
+  displayResumeCommand?: string;
+  capturedAt?: string;
+  savedAt?: string;
+  sourceSessionId?: string;
+  tmuxName?: string;
+  codexCommand?: string;
+  source?: ResumeMemorySource;
+  note?: string;
+  importedAt?: string;
+  status: ResumeMemoryStatus;
+  reason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface HostSummary {
   id: string;
@@ -17,6 +83,34 @@ export interface HostSummary {
   allowedCwds: string[];
   adapter: AdapterKind;
   enabled: boolean;
+  codexCommand?: string;
+  tmuxPrefix?: string;
+  sshMode: "mock" | "alias" | "structured" | "local";
+  sshAlias?: string;
+  ssh?: {
+    host: string;
+    port: number;
+    user: string;
+    identityKeyId: string;
+  };
+  connectionSummary?: string;
+}
+
+export interface LocalProjectSummary {
+  name: string;
+  absolutePath: string;
+  root: string;
+  allowlisted: boolean;
+}
+
+export interface SshKeySummary {
+  id: string;
+  label: string;
+  enabled: boolean;
+  createdAt: string;
+  fingerprint?: string | null;
+  comment?: string;
+  managed: boolean;
 }
 
 export interface SessionSummary {
@@ -33,6 +127,13 @@ export interface SessionSummary {
   exitCode?: number | null;
   exitSignal?: string | null;
   errorMessage?: string;
+  isNamed?: boolean;
+  startedWithResume?: boolean;
+  resumeStatus?: SessionResumeStatus;
+  resumeMemoryId?: string;
+  resumeStrategy?: ResumeStrategy;
+  resumeArgPreview?: string;
+  displayResumeCommand?: string;
 }
 
 export interface TerminalSize {
@@ -71,6 +172,8 @@ export type ClientToServerMessage =
       cwd: string;
       name?: string;
       size: TerminalSize;
+      skipPreflight?: boolean;
+      resumeMode?: "auto" | "fresh";
     }
   | {
       type: "attachSession";
@@ -93,9 +196,39 @@ export type ClientToServerMessage =
       sessionId: string;
     }
   | {
+      type: "requestSaveAndCloseSession";
+      requestId: string;
+      sessionId: string;
+    }
+  | {
+      type: "deleteSession";
+      requestId: string;
+      sessionId: string;
+      mode: "delete-card" | "save-close-delete";
+    }
+  | {
       type: "terminateSession";
       requestId: string;
       sessionId: string;
+    }
+  | {
+      type: "clearFailedSessions";
+      requestId: string;
+    }
+  | {
+      type: "clearEndedSessions";
+      requestId: string;
+    }
+  | {
+      type: "forgetResumeMemory";
+      requestId: string;
+      hostId: string;
+      cwd: string;
+      sessionName: string;
+    }
+  | {
+      type: "listResumeMemory";
+      requestId: string;
     }
   | {
       type: "ping";
@@ -109,6 +242,8 @@ export type ServerToClientMessage =
       serverTime: string;
       hosts: HostSummary[];
       sessions: SessionSummary[];
+      resumeMemory: CodexResumeMemory[];
+      maxLiveSessions: number;
     }
   | {
       type: "sessionCreated";
@@ -135,10 +270,38 @@ export type ServerToClientMessage =
       exitSignal?: string | null;
     }
   | {
+      type: "sessionsCleared";
+      requestId: string;
+      sessionIds: string[];
+    }
+  | {
+      type: "sessionDeleted";
+      requestId: string;
+      sessionId: string;
+    }
+  | {
+      type: "saveAndCloseResult";
+      requestId: string;
+      sessionId: string;
+      ok: boolean;
+      message: string;
+      memory?: CodexResumeMemory;
+    }
+  | {
+      type: "resumeMemoryUpdated";
+      memory: CodexResumeMemory;
+    }
+  | {
+      type: "resumeMemoryList";
+      requestId: string;
+      memory: CodexResumeMemory[];
+    }
+  | {
       type: "error";
       requestId?: string;
       code: string;
       message: string;
+      preflight?: HostDiagnosticResult;
     }
   | {
       type: "pong";

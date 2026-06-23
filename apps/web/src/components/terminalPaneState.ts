@@ -45,7 +45,7 @@ export function selectFocusedSessionId(currentFocusedId: string | null, sessionI
 }
 
 export function canAttachSession(status: SessionStatus, connected: boolean): boolean {
-  return connected && status !== "exited";
+  return connected && status !== "exited" && status !== "error" && status !== "deleted" && status !== "saving-resume";
 }
 
 export function canAutoAttachSession(status: SessionStatus, connected: boolean): boolean {
@@ -53,7 +53,7 @@ export function canAutoAttachSession(status: SessionStatus, connected: boolean):
 }
 
 export function canTerminateSession(status: SessionStatus): boolean {
-  return status !== "exited" && status !== "stale";
+  return status !== "exited" && status !== "stale" && status !== "deleted" && status !== "saving-resume";
 }
 
 export function formatSessionTimestamp(value: string): string {

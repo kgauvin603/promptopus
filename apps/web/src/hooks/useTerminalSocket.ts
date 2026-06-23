@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   isTerminalSize,
   type ClientToServerMessage,
+  type CodexResumeMemory,
+  type HostDiagnosticResult,
   type HostSummary,
   type ServerToClientMessage,
   type SessionSummary,
@@ -13,6 +15,7 @@ export type ConnectionState = "idle" | "connecting" | "connected" | "disconnecte
 
 const INITIAL_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5_000;
+const DEFAULT_MAX_LIVE_SESSIONS = 4;
 export const RECONNECTING_ERROR = "WebSocket disconnected; retrying...";
 
 export interface CreateSessionInput {
@@ -22,17 +25,33 @@ export interface CreateSessionInput {
   size: TerminalSize;
 }
 
+export interface CreateSessionOptions {
+  skipPreflight?: boolean;
+  resumeMode?: "auto" | "fresh";
+}
+
+export interface PreflightFailure {
+  requestId: string;
+  input: CreateSessionInput;
+  message: string;
+  result: HostDiagnosticResult;
+}
+
 export function useTerminalSocket(token: string | null) {
   const wsRef = useRef<WebSocket | null>(null);
   const attachedSessionIds = useRef(new Set<string>());
   const outputHandlers = useRef(new Map<string, Set<OutputHandler>>());
   const outputBacklog = useRef(new Map<string, string[]>());
+  const pendingCreates = useRef(new Map<string, CreateSessionInput>());
   const previousToken = useRef<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionState>("idle");
   const [hosts, setHosts] = useState<HostSummary[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [resumeMemory, setResumeMemory] = useState<CodexResumeMemory[]>([]);
+  const [maxLiveSessions, setMaxLiveSessions] = useState(DEFAULT_MAX_LIVE_SESSIONS);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [preflightFailure, setPreflightFailure] = useState<PreflightFailure | null>(null);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
 
   const upsertSession = useCallback((session: SessionSummary) => {
@@ -45,17 +64,33 @@ export function useTerminalSocket(token: string | null) {
     });
   }, []);
 
+  const upsertResumeMemory = useCallback((memory: CodexResumeMemory) => {
+    setResumeMemory((current) => {
+      const visible = memory.status !== "forgotten";
+      const existing = current.findIndex((item) => item.id === memory.id);
+      if (!visible) return existing === -1 ? current : current.filter((item) => item.id !== memory.id);
+      if (existing === -1) return [memory, ...current];
+      const next = [...current];
+      next[existing] = memory;
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!token) {
       previousToken.current = null;
       wsRef.current = null;
       attachedSessionIds.current.clear();
       outputBacklog.current.clear();
+      pendingCreates.current.clear();
       setConnected(false);
       setConnectionState("idle");
       setHosts([]);
       setSessions([]);
+      setResumeMemory([]);
+      setMaxLiveSessions(DEFAULT_MAX_LIVE_SESSIONS);
       setLastError(null);
+      setPreflightFailure(null);
       return;
     }
 
@@ -65,8 +100,12 @@ export function useTerminalSocket(token: string | null) {
     if (tokenChanged) {
       attachedSessionIds.current.clear();
       outputBacklog.current.clear();
+      pendingCreates.current.clear();
       setHosts([]);
       setSessions([]);
+      setResumeMemory([]);
+      setMaxLiveSessions(DEFAULT_MAX_LIVE_SESSIONS);
+      setPreflightFailure(null);
     }
 
     let disposed = false;
@@ -143,9 +182,13 @@ export function useTerminalSocket(token: string | null) {
           case "hello":
             setHosts(message.hosts);
             setSessions(message.sessions);
+            setResumeMemory(message.resumeMemory);
+            setMaxLiveSessions(Number.isInteger(message.maxLiveSessions) ? message.maxLiveSessions : DEFAULT_MAX_LIVE_SESSIONS);
             break;
           case "sessionCreated":
             attachedSessionIds.current.add(message.session.id);
+            pendingCreates.current.delete(message.requestId);
+            setPreflightFailure((current) => current?.requestId === message.requestId ? null : current);
             upsertSession(message.session);
             break;
           case "sessionUpdated":
@@ -174,8 +217,44 @@ export function useTerminalSocket(token: string | null) {
                 }
               : session));
             break;
+          case "sessionsCleared": {
+            const removed = new Set(message.sessionIds);
+            for (const sessionId of removed) {
+              attachedSessionIds.current.delete(sessionId);
+              outputBacklog.current.delete(sessionId);
+            }
+            setSessions((current) => current.filter((session) => !removed.has(session.id)));
+            break;
+          }
+          case "sessionDeleted":
+            attachedSessionIds.current.delete(message.sessionId);
+            outputBacklog.current.delete(message.sessionId);
+            setSessions((current) => current.filter((session) => session.id !== message.sessionId));
+            break;
+          case "saveAndCloseResult":
+            if (!message.ok) setLastError(message.message);
+            if (message.memory) upsertResumeMemory(message.memory);
+            break;
+          case "resumeMemoryUpdated":
+            upsertResumeMemory(message.memory);
+            break;
+          case "resumeMemoryList":
+            setResumeMemory(message.memory);
+            break;
           case "error":
             if (isTransientResizeValidationError(message)) break;
+            if (message.code === "preflight_failed" && message.requestId && message.preflight) {
+              const input = pendingCreates.current.get(message.requestId);
+              pendingCreates.current.delete(message.requestId);
+              if (input) {
+                setPreflightFailure({
+                  requestId: message.requestId,
+                  input,
+                  message: message.message,
+                  result: message.preflight
+                });
+              }
+            }
             setLastError(message.message);
             break;
           case "pong":
@@ -195,7 +274,7 @@ export function useTerminalSocket(token: string | null) {
         ws.close();
       }
     };
-  }, [connectionAttempt, token, upsertSession]);
+  }, [connectionAttempt, token, upsertResumeMemory, upsertSession]);
 
   const send = useCallback((message: ClientToServerMessage) => {
     const ws = wsRef.current;
@@ -207,20 +286,25 @@ export function useTerminalSocket(token: string | null) {
     return true;
   }, []);
 
-  const createSession = useCallback((input: CreateSessionInput) => {
+  const createSession = useCallback((input: CreateSessionInput, options?: CreateSessionOptions) => {
     if (!isTerminalSize(input.size)) {
       setLastError("Cannot start session: valid terminal size is required");
       return;
     }
 
-    send({
+    const requestId = crypto.randomUUID();
+    pendingCreates.current.set(requestId, input);
+    const sent = send({
       type: "createSession",
-      requestId: crypto.randomUUID(),
+      requestId,
       hostId: input.hostId,
       cwd: input.cwd,
       ...(input.name === undefined ? {} : { name: input.name }),
-      size: input.size
+      size: input.size,
+      ...(options?.skipPreflight === undefined ? {} : { skipPreflight: options.skipPreflight }),
+      ...(options?.resumeMode === undefined ? {} : { resumeMode: options.resumeMode })
     });
+    if (!sent) pendingCreates.current.delete(requestId);
   }, [send]);
 
   const attachSession = useCallback((sessionId: string, size: TerminalSize) => {
@@ -249,6 +333,29 @@ export function useTerminalSocket(token: string | null) {
     }
   }, [send]);
 
+  const saveAndCloseSession = useCallback((sessionId: string) => {
+    send({ type: "requestSaveAndCloseSession", requestId: crypto.randomUUID(), sessionId });
+  }, [send]);
+
+  const deleteSession = useCallback((sessionId: string, mode: "delete-card" | "save-close-delete") => {
+    if (send({ type: "deleteSession", requestId: crypto.randomUUID(), sessionId, mode })) {
+      if (mode === "delete-card") {
+        attachedSessionIds.current.delete(sessionId);
+        outputBacklog.current.delete(sessionId);
+      }
+    }
+  }, [send]);
+
+  const forgetResumeMemory = useCallback((input: { hostId: string; cwd: string; sessionName: string }) => {
+    send({
+      type: "forgetResumeMemory",
+      requestId: crypto.randomUUID(),
+      hostId: input.hostId,
+      cwd: input.cwd,
+      sessionName: input.sessionName
+    });
+  }, [send]);
+
   const writeInput = useCallback((sessionId: string, data: string) => {
     send({ type: "input", sessionId, data });
   }, [send]);
@@ -264,9 +371,18 @@ export function useTerminalSocket(token: string | null) {
     }
   }, [send]);
 
+  const clearFailedSessions = useCallback(() => {
+    send({ type: "clearEndedSessions", requestId: crypto.randomUUID() });
+  }, [send]);
+
+  const clearPreflightFailure = useCallback(() => {
+    setPreflightFailure(null);
+  }, []);
+
   const reconnect = useCallback(() => {
     attachedSessionIds.current.clear();
     setLastError(null);
+    setPreflightFailure(null);
     setConnectionState("connecting");
     setConnected(false);
     setConnectionAttempt((attempt) => attempt + 1);
@@ -292,14 +408,22 @@ export function useTerminalSocket(token: string | null) {
     connectionState,
     hosts,
     sessions,
+    resumeMemory,
+    maxLiveSessions,
     lastError,
+    preflightFailure,
     reconnect,
     createSession,
     attachSession,
     detachSession,
+    saveAndCloseSession,
+    deleteSession,
+    forgetResumeMemory,
     writeInput,
     resize,
     terminate,
+    clearFailedSessions,
+    clearPreflightFailure,
     subscribeOutput
   };
 }

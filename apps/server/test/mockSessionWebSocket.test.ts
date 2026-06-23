@@ -41,6 +41,7 @@ test("mock session runs through the terminal WebSocket", async () => {
     CODEX_MUX_SSH_BATCH_MODE: "true",
     CODEX_MUX_ALLOW_NON_LOOPBACK: "false",
     CODEX_MUX_ENABLE_APP_SERVER: "false",
+    CODEX_MUX_ENABLE_MOCK_HOST: "true",
     CODEX_MUX_MAX_SESSIONS: 8,
     CODEX_MUX_MAX_SESSIONS_PER_HOST: 4,
     CODEX_MUX_IDLE_TIMEOUT_MS: 0,
@@ -48,6 +49,7 @@ test("mock session runs through the terminal WebSocket", async () => {
     sshBatchMode: true,
     allowNonLoopbackBind: false,
     enableAppServer: false,
+    enableMockHost: true,
     repoRoot
   };
 
@@ -98,7 +100,7 @@ test("mock session runs through the terminal WebSocket", async () => {
 
     const created = await messages.waitFor((message) => message.type === "sessionCreated" && message.requestId === "create-1");
     assert.equal(created.session.adapter, "mock");
-    assert.equal(created.session.status, "connecting");
+    assert.equal(created.session.status, "connected");
     const sessionId = created.session.id;
 
     const banner = await messages.waitFor((message) => message.type === "output" && message.sessionId === sessionId && message.data.includes("Mock Codex session ready"));
@@ -205,7 +207,24 @@ function waitForOpen(ws: WebSocket): Promise<void> {
   if (ws.readyState === WebSocket.OPEN) return Promise.resolve();
 
   return new Promise((resolve, reject) => {
-    ws.once("open", resolve);
-    ws.once("error", reject);
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for WebSocket open"));
+    }, 2_000);
+    const cleanup = () => {
+      clearTimeout(timeout);
+      ws.off("open", handleOpen);
+      ws.off("error", handleError);
+    };
+    const handleOpen = () => {
+      cleanup();
+      resolve();
+    };
+    const handleError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    ws.once("open", handleOpen);
+    ws.once("error", handleError);
   });
 }

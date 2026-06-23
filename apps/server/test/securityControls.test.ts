@@ -92,6 +92,39 @@ test("terminal socket keeps create and attach size validation strict while ignor
     sessionId: "session-1",
     reason: "valid terminal size is required"
   });
+
+  assert.deepEqual(parseClientMessage(JSON.stringify({
+    type: "createSession",
+    requestId: "create-2",
+    hostId: "mock-local",
+    cwd: "/tmp",
+    size: { cols: 120, rows: 32 },
+    skipPreflight: true
+  }), limits), {
+    type: "createSession",
+    requestId: "create-2",
+    hostId: "mock-local",
+    cwd: "/tmp",
+    size: { cols: 120, rows: 32 },
+    skipPreflight: true
+  });
+
+  assert.throws(() => parseClientMessage(JSON.stringify({
+    type: "createSession",
+    requestId: "create-3",
+    hostId: "mock-local",
+    cwd: "/tmp",
+    size: { cols: 120, rows: 32 },
+    skipPreflight: "true"
+  }), limits), /skipPreflight must be a boolean/);
+
+  assert.deepEqual(parseClientMessage(JSON.stringify({
+    type: "clearFailedSessions",
+    requestId: "clear-1"
+  }), limits), {
+    type: "clearFailedSessions",
+    requestId: "clear-1"
+  });
 });
 
 test("audit log and sqlite state files are private to the local user", async () => {

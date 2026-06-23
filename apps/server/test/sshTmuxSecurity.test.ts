@@ -1,18 +1,30 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { HostConfig } from "../src/config/hostRegistry.js";
 import {
   buildRemoteTmuxAttachCommand,
   buildRemoteTmuxCodexCommand,
+  buildRemoteTmuxSendKeysCommand,
   buildRemoteTmuxKillCommand,
-  buildRemoteTmuxResizeCommand,
   buildSshTmuxCodexArgs,
+  buildSshTmuxSendKeysArgs,
   buildSshTmuxKillSessionArgs,
-  buildSshTmuxResizeSessionArgs
+  resolveSshExecutable,
+  sshDisplayTarget
 } from "../src/sessions/adapters/SshTmuxCodexAdapter.js";
 import {
+  buildLocalTmuxCodexArgs,
+  buildLocalTmuxSendKeysArgs
+} from "../src/sessions/adapters/LocalTmuxCodexAdapter.js";
+import {
+  assertSafeHostAddress,
+  assertSafeSlug,
   assertSafeSshAlias,
+  assertSafeUnixUser,
+  isLocalPathAllowed,
   isPathAllowed,
+  normalizeLocalPath,
   parseCodexCommand,
   sanitizeTmuxName,
   shellQuote
@@ -30,6 +42,33 @@ test("remote cwd must stay inside an allowed prefix", () => {
   assert.throws(() => isPathAllowed("/home/you/projects/\napp", ["/home/you/projects"]), /control characters/);
   assert.throws(() => isPathAllowed("/home/you/projects/$(touch-pwned)", ["/home/you/projects"]), /unsupported characters/);
   assert.throws(() => isPathAllowed("/home/you/projects/app;rm", ["/home/you/projects"]), /unsupported characters/);
+});
+
+test("local cwd must stay inside an allowed local project prefix", () => {
+  assert.equal(isLocalPathAllowed("/Users/you/Projects/app", ["/Users/you/Projects"]), true);
+  assert.equal(isLocalPathAllowed("/Users/you/Projects/app/src", ["/Users/you/Projects"]), true);
+  assert.equal(isLocalPathAllowed("/Users/you/Projects-old", ["/Users/you/Projects"]), false);
+  assert.equal(normalizeLocalPath("/Users/you/Projects/app/.."), "/Users/you/Projects");
+  assert.throws(() => normalizeLocalPath("/"), /filesystem root/);
+  assert.throws(() => normalizeLocalPath("relative/path"), /absolute path/);
+  assert.throws(() => normalizeLocalPath("~/Projects/app"), /home-expansion/);
+  assert.throws(() => normalizeLocalPath("/Users/you/Projects/\napp"), /control characters/);
+  assert.throws(() => normalizeLocalPath("/Users/you/Projects/$(touch-pwned)"), /unsupported characters/);
+  assert.throws(() => normalizeLocalPath("/Users/you/Projects/app;rm"), /unsupported characters/);
+});
+
+test("host, key id, and username validators reject shell-shaped input", () => {
+  assert.doesNotThrow(() => assertSafeSlug("oci-key-2026-01-02", "SSH key id"));
+  assert.doesNotThrow(() => assertSafeSlug("ssh-key-2026-01-02", "SSH key id"));
+  assert.doesNotThrow(() => assertSafeHostAddress("203.0.113.10"));
+  assert.doesNotThrow(() => assertSafeHostAddress("codex-host.example.internal"));
+  assert.doesNotThrow(() => assertSafeUnixUser("opc"));
+
+  assert.throws(() => assertSafeSlug("-oProxyCommand", "SSH key id"), /Unsafe SSH key id/);
+  assert.throws(() => assertSafeHostAddress("http://203.0.113.10"), /hostname or IP|unsafe/i);
+  assert.throws(() => assertSafeHostAddress("203.0.113.10;rm"), /unsafe/i);
+  assert.throws(() => assertSafeHostAddress("host $(touch pwned)"), /unsafe/i);
+  assert.throws(() => assertSafeUnixUser("opc;rm"), /Unsafe SSH username/);
 });
 
 test("ssh aliases are config aliases, not ssh option strings", () => {
@@ -77,6 +116,115 @@ test("remote tmux command quotes cwd, tmux name, and codex argv", () => {
   );
 });
 
+test("remote tmux command appends validated resume arg when provided", () => {
+  const command = buildRemoteTmuxCodexCommand(
+    "/home/you/projects/app",
+    "codex-mux-devbox-test",
+    "codex --profile qa",
+    "test-session-123"
+  );
+
+  assert.match(command, /^tmux new-session -A -s /);
+  assert.equal(command.includes("codex"), true);
+  assert.equal(command.includes("--profile"), true);
+  assert.equal(command.includes("qa"), true);
+  assert.equal(command.includes("resume"), true);
+  assert.equal(command.includes("test-session-123"), true);
+  assert.throws(
+    () => buildRemoteTmuxCodexCommand("/home/you/projects/app", "codex-mux-devbox-test", "codex", "abc;rm"),
+    /Unsafe Codex resume arg/
+  );
+});
+
+test("remote tmux command uses codex resume --last for last-in-cwd strategy", () => {
+  const command = buildRemoteTmuxCodexCommand(
+    "/home/you/projects/app",
+    "codex-mux-devbox-test",
+    "codex --profile qa",
+    { strategy: "last-in-cwd" }
+  );
+
+  assert.match(command, /^tmux new-session -A -s /);
+  assert.equal(command.includes("resume"), true);
+  assert.equal(command.includes("--last"), true);
+  assert.equal(command.includes("test-session-123"), false);
+});
+
+test("local tmux command constructs fresh and resume launches without SSH", () => {
+  const fresh = buildLocalTmuxCodexArgs({
+    cwd: "/Users/you/Projects/app",
+    tmuxName: "codex-mux-local-app",
+    codexCommand: "codex --profile qa",
+    mode: "create-or-attach"
+  });
+  assert.deepEqual(fresh.slice(0, 4), ["new-session", "-A", "-s", "codex-mux-local-app"]);
+  assert.match(fresh.at(-1) ?? "", /^cd /);
+  assert.match(fresh.at(-1) ?? "", /&& exec 'codex' '--profile' 'qa'$/);
+  assert.equal(fresh.join(" ").includes("ssh"), false);
+
+  const last = buildLocalTmuxCodexArgs({
+    cwd: "/Users/you/Projects/app",
+    tmuxName: "codex-mux-local-app",
+    codexCommand: "codex",
+    mode: "create-or-attach",
+    resume: { strategy: "last-in-cwd" }
+  });
+  assert.match(last.at(-1) ?? "", /'codex' 'resume' '--last'$/);
+
+  const sessionId = buildLocalTmuxCodexArgs({
+    cwd: "/Users/you/Projects/app",
+    tmuxName: "codex-mux-local-app",
+    codexCommand: "codex",
+    mode: "create-or-attach",
+    resume: { strategy: "session-id", resumeArg: "test-session-123" }
+  });
+  assert.match(sessionId.at(-1) ?? "", /'codex' 'resume' 'test-session-123'$/);
+  assert.throws(
+    () => buildLocalTmuxCodexArgs({
+      cwd: "/Users/you/Projects/app",
+      tmuxName: "codex-mux-local-app",
+      codexCommand: "codex",
+      mode: "create-or-attach",
+      resume: { strategy: "session-id", resumeArg: "abc;rm" }
+    }),
+    /Unsafe Codex resume arg/
+  );
+});
+
+test("local save and close control path sends tmux send-keys with clear-line quit", () => {
+  assert.deepEqual(
+    buildLocalTmuxSendKeysArgs("codex-mux-local-app", "/quit"),
+    ["send-keys", "-t", "codex-mux-local-app", "C-u", "/quit", "Enter"]
+  );
+  assert.throws(() => buildLocalTmuxSendKeysArgs("codex-mux-local-app", "quit" as "/quit"), /Unsupported Codex exit command/);
+});
+
+test("save and close control path sends tmux send-keys with clear-line quit", () => {
+  const host: HostConfig = {
+    id: "devbox",
+    label: "Dev Box",
+    sshAlias: "devbox",
+    defaultCwd: "/home/you/projects/app",
+    allowedCwds: ["/home/you/projects"],
+    codexCommand: "codex",
+    enabled: true,
+    adapter: "ssh-tmux-codex"
+  };
+
+  const remote = buildRemoteTmuxSendKeysCommand("codex-mux-devbox-test", "/quit");
+  assert.equal(remote, `exec tmux send-keys -t ${shellQuote("codex-mux-devbox-test")} C-u ${shellQuote("/quit")} Enter`);
+
+  const args = buildSshTmuxSendKeysArgs({
+    host,
+    tmuxName: "codex-mux-devbox-test",
+    sshBatchMode: true,
+    command: "/quit"
+  });
+  assert.equal(args.at(-2), "devbox");
+  assert.equal(args.at(-1), remote);
+  assert.throws(() => buildRemoteTmuxSendKeysCommand("codex-mux-devbox-test", "quit" as "/quit"), /Unsupported Codex exit command/);
+});
+
 test("ssh args use allowlisted alias and preserve host key checking", () => {
   const host: HostConfig = {
     id: "devbox",
@@ -94,7 +242,8 @@ test("ssh args use allowlisted alias and preserve host key checking", () => {
     cwd: host.defaultCwd,
     tmuxName: "codex-mux-devbox-test",
     sshBatchMode: true,
-    mode: "create-or-attach"
+    mode: "create-or-attach",
+    resumeArg: "resume-123"
   });
 
   assert.deepEqual(args.slice(0, 9), [
@@ -112,6 +261,80 @@ test("ssh args use allowlisted alias and preserve host key checking", () => {
   assert.equal(args.at(-2), "devbox");
   assert.notEqual(args.includes("StrictHostKeyChecking=no"), true);
   assert.match(args.at(-1) ?? "", /^tmux new-session -A -s /);
+  assert.equal((args.at(-1) ?? "").includes("resume-123"), true);
+});
+
+test("structured ssh args use server-resolved identity key argv", () => {
+  const host: HostConfig = {
+    id: "oci-codex",
+    label: "OCI Codex",
+    ssh: {
+      host: "203.0.113.10",
+      port: 22,
+      user: "opc",
+      identityKeyId: "oci-key-2026-01-02",
+      resolvedIdentityKeyPath: "/repo/.local/ssh-keys/oci-key-2026-01-02.key"
+    },
+    defaultCwd: "/home/opc",
+    allowedCwds: ["/home/opc", "/home/opc/projects"],
+    codexCommand: "codex",
+    enabled: true,
+    adapter: "ssh-tmux-codex"
+  };
+
+  const args = buildSshTmuxCodexArgs({
+    host,
+    cwd: host.defaultCwd,
+    tmuxName: "codex-mux-oci-test",
+    sshBatchMode: true,
+    mode: "create-or-attach"
+  });
+
+  assert.equal(args.includes("StrictHostKeyChecking=no"), false);
+  assert.equal(args.includes("IdentitiesOnly=yes"), true);
+  assert.equal(args.includes("/repo/.local/ssh-keys/oci-key-2026-01-02.key"), true);
+  assert.equal(args.includes("opc@203.0.113.10"), true);
+  assert.equal(args.includes("opc@203.0.113.10:22"), false);
+  assert.equal(args.includes("-p"), true);
+  assert.equal(args[args.indexOf("-p") + 1], "22");
+  assert.match(args.at(-1) ?? "", /^tmux new-session -A -s /);
+});
+
+test("structured ssh args include port through -p and never user@host:port", () => {
+  const host: HostConfig = {
+    id: "oci-codex",
+    label: "OCI Codex",
+    ssh: {
+      host: "203.0.113.10",
+      port: 2222,
+      user: "opc",
+      identityKeyId: "oci-key-2026-01-02",
+      resolvedIdentityKeyPath: "/repo/.local/ssh-keys/oci-key-2026-01-02.key"
+    },
+    defaultCwd: "/home/opc",
+    allowedCwds: ["/home/opc"],
+    codexCommand: "codex",
+    enabled: true,
+    adapter: "ssh-tmux-codex"
+  };
+
+  const args = buildSshTmuxCodexArgs({
+    host,
+    cwd: host.defaultCwd,
+    tmuxName: "codex-mux-oci-test",
+    sshBatchMode: true,
+    mode: "create-or-attach"
+  });
+
+  assert.equal(args.includes("-p"), true);
+  assert.equal(args[args.indexOf("-p") + 1], "2222");
+  assert.equal(args.includes("opc@203.0.113.10"), true);
+  assert.equal(args.includes("opc@203.0.113.10:2222"), false);
+  assert.equal(sshDisplayTarget(host), "opc@203.0.113.10 -p 2222");
+});
+
+test("ssh executable resolver chooses an ssh executable path", () => {
+  assert.match(resolveSshExecutable(), /(^|\/)ssh$/);
 });
 
 test("reconnect ssh args attach only to the known tmux session", () => {
@@ -188,43 +411,10 @@ test("terminate ssh args kill only the known tmux session", () => {
   assert.doesNotMatch(args.at(-1) ?? "", /--profile|&& exec|new-session/);
 });
 
-test("resize ssh args resize only the known tmux session", () => {
-  const host: HostConfig = {
-    id: "devbox",
-    label: "Dev Box",
-    sshAlias: "devbox",
-    defaultCwd: "/home/you/projects/app",
-    allowedCwds: ["/home/you/projects"],
-    codexCommand: "codex --profile qa",
-    enabled: true,
-    adapter: "ssh-tmux-codex"
-  };
-
-  const args = buildSshTmuxResizeSessionArgs({
-    host,
-    tmuxName: "codex-mux-devbox-restored",
-    sshBatchMode: true,
-    cols: 120,
-    rows: 32
-  });
-
-  assert.deepEqual(args.slice(0, 9), [
-    "-T",
-    "-o",
-    "StrictHostKeyChecking=yes",
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "ServerAliveInterval=30",
-    "-o",
-    "ServerAliveCountMax=3"
-  ]);
-  assert.equal(args.includes("BatchMode=yes"), true);
-  assert.equal(args.at(-2), "devbox");
-  assert.equal(args.at(-1), buildRemoteTmuxResizeCommand("codex-mux-devbox-restored", 120, 32));
-  assert.match(args.at(-1) ?? "", /^exec tmux resize-window -t /);
-  assert.doesNotMatch(args.at(-1) ?? "", /--profile|&& exec|new-session|kill-session/);
-  assert.throws(() => buildRemoteTmuxResizeCommand("codex-mux-devbox-restored", 0, 32), /cols/);
+test("ssh adapter production source does not include tmux resize command injection", () => {
+  const source = readFileSync(new URL("../src/sessions/adapters/SshTmuxCodexAdapter.ts", import.meta.url), "utf8");
+  assert.equal(source.includes(["resize", "window"].join("-")), false);
+  assert.equal(source.includes(["resize", "pane"].join("-")), false);
 });
 
 test("terminal input messages are byte limited", () => {
@@ -236,4 +426,31 @@ test("terminal input messages are byte limited", () => {
     () => parseClientMessage(JSON.stringify({ type: "input", sessionId: "session-1", data: "nope" }), { maxInputBytes: 2 }),
     /input data exceeds 2 bytes/
   );
+});
+
+test("create session messages strip raw SSH details at the protocol boundary", () => {
+  const message = parseClientMessage(JSON.stringify({
+    type: "createSession",
+    requestId: "create-1",
+    hostId: "oci-codex-1",
+    cwd: "/home/opc",
+    name: "safe",
+    size: { cols: 120, rows: 32 },
+    host: "203.0.113.10",
+    user: "opc",
+    keyPath: "/tmp/id_rsa",
+    sshOptions: ["-o", "ProxyCommand=sh"],
+    command: "ssh -i /tmp/id_rsa opc@203.0.113.10",
+    resumeCommand: "codex resume $(touch pwned)",
+    resumeArg: "$(touch pwned)"
+  }), { maxInputBytes: 16_384 });
+
+  assert.deepEqual(message, {
+    type: "createSession",
+    requestId: "create-1",
+    hostId: "oci-codex-1",
+    cwd: "/home/opc",
+    name: "safe",
+    size: { cols: 120, rows: 32 }
+  });
 });

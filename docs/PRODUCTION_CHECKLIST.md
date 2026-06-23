@@ -15,7 +15,7 @@
    npm run init:local
    ```
 
-4. Keep `.env.local`, `config/hosts.local.json`, and `.local/` off Git remotes and out of chat or ticket systems.
+4. Keep `.env.local`, `config/hosts.local.json`, `config/ssh-keys.local.json`, and `.local/` off Git remotes and out of chat or ticket systems.
 
 ## Configure
 
@@ -107,8 +107,16 @@ Logs are under `.local/logs/`.
 
 ## Add SSH Host
 
-1. Add a `~/.ssh/config` alias. Do not put raw hostnames in browser workflows.
-2. Verify the alias manually:
+1. Choose one setup mode:
+   - Managed key vault: import a private key into `.local/ssh-keys`, then create a structured saved host.
+   - OpenSSH alias: add a `~/.ssh/config` alias and save only that alias in codex-mux.
+2. Verify SSH manually. For managed keys, verify the equivalent command first:
+
+   ```bash
+   ssh -i ssh-key-2026-01-02.key opc@203.0.113.10
+   ```
+
+   For aliases:
 
    ```bash
    ssh <alias>
@@ -128,7 +136,16 @@ Logs are under `.local/logs/`.
    codex
    ```
 
-5. Add the host to `config/hosts.local.json` with:
+5. Add the host from the web UI or CLI:
+
+   ```bash
+   npm run ssh-key:import -- --label "OCI key 2026-01-02" --file ~/Downloads/ssh-key-2026-01-02.key
+   npm run host:add -- --label "OCI Codex Host" --host 203.0.113.10 --user opc --port 22 --key oci-key-2026-01-02 --cwd /home/opc --allowed-cwd /home/opc --allowed-cwd /home/opc/projects --allowed-cwd /home/opc/Projects --codex-command codex
+   ```
+
+   The cwd values are paths on the remote host, not paths on the Mac running codex-mux.
+
+   Alias mode can be configured in the web UI or `config/hosts.local.json` with:
 
    - `id`
    - `label`
@@ -145,8 +162,10 @@ With the backend running:
 
 ```bash
 TOKEN=$(awk -F= '/^CODEX_MUX_OWNER_TOKEN=/{print $2}' .env.local)
-curl -fsS -H "Authorization: Bearer $TOKEN" \
-  "http://127.0.0.1:4321/api/hosts/<hostId>/test?cwd=/absolute/project/path"
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"cwd":"/absolute/project/path"}' \
+  "http://127.0.0.1:4321/api/hosts/<hostId>/test"
 ```
 
 The diagnostic must pass before relying on the host for production work.
@@ -165,7 +184,7 @@ The diagnostic must pass before relying on the host for production work.
 - Frontend missing: run `npm run build`.
 - Cannot unlock: rotate or re-copy `CODEX_MUX_OWNER_TOKEN` from `.env.local`.
 - Socket disconnected: verify `npm run start:prod` or LaunchAgent status.
-- SSH fails: run `ssh <alias>` from Terminal, then the host diagnostic endpoint.
+- SSH fails: run the equivalent `ssh` command from Terminal, then the host diagnostic endpoint.
 - Stale sessions: run `npm run sessions -- list`, attach to recover, or clean old local rows after checking remote `tmux ls`.
 - LaunchAgent exits: inspect `.local/logs/launch-agent.err.log`.
 
@@ -185,6 +204,7 @@ Back up local metadata if needed:
 ```bash
 cp .local/state/codex-mux.sqlite .local/state/codex-mux.sqlite.backup
 cp .local/audit/audit.jsonl .local/audit/audit.jsonl.backup
+tar -czf .local/ssh-keys.backup.tgz .local/ssh-keys config/ssh-keys.local.json
 ```
 
 To roll back code, stop codex-mux, check out the known good revision, run `npm install` if dependencies changed, run `npm run build`, then restart. Rolling back local SQLite schema may require restoring the backup from before the update.

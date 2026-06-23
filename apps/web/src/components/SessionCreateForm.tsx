@@ -1,18 +1,60 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import type { HostSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexResumeMemory, HostDiagnosticCheck, HostSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CreateSessionOptions, PreflightFailure } from "../hooks/useTerminalSocket.js";
+import { isAtLiveSessionLimit, maxLiveSessionsMessage } from "./workbenchState.js";
 
 interface Props {
   hosts: HostSummary[];
+  resumeMemory: CodexResumeMemory[];
   disabled: boolean;
-  onCreate(input: { hostId: string; cwd: string; name?: string; size: TerminalSize }): void;
+  liveSessionCount: number;
+  maxLiveSessions: number;
+  preflightFailure: PreflightFailure | null;
+  onCreate(input: { hostId: string; cwd: string; name?: string; size: TerminalSize }, options?: CreateSessionOptions): void;
+  onDismissPreflight(): void;
+  onStartAnyway(): void;
 }
 
-export function SessionCreateForm({ hosts, disabled, onCreate }: Props) {
+export function SessionCreateForm({
+  hosts,
+  resumeMemory,
+  disabled,
+  liveSessionCount,
+  maxLiveSessions,
+  preflightFailure,
+  onCreate,
+  onDismissPreflight,
+  onStartAnyway
+}: Props) {
   const enabledHosts = useMemo(() => hosts.filter((host) => host.enabled), [hosts]);
   const [hostId, setHostId] = useState("");
   const selectedHost = enabledHosts.find((host) => host.id === hostId) ?? enabledHosts[0];
   const [cwd, setCwd] = useState("/tmp");
   const [name, setName] = useState("");
+  const [resumePrevious, setResumePrevious] = useState(true);
+  const trimmedName = name.trim();
+  const atLiveSessionLimit = isAtLiveSessionLimit(liveSessionCount, maxLiveSessions);
+  const startDisabled = disabled || !selectedHost || atLiveSessionLimit;
+  const matchingResume = selectedHost && trimmedName
+    ? resumeMemory.find((memory) =>
+        memory.status === "available" &&
+        memory.hostId === selectedHost.id &&
+        memory.cwd === cwd &&
+        memory.sessionName === trimmedName)
+    : undefined;
+  const sameCwdResumeNames = selectedHost
+    ? new Set(resumeMemory
+        .filter((memory) =>
+          memory.status === "available" &&
+          memory.hostId === selectedHost.id &&
+          memory.cwd === cwd)
+        .map((memory) => memory.sessionName))
+    : new Set<string>();
+  const showLastInCwdCaution = Boolean(
+    matchingResume?.strategy === "last-in-cwd" &&
+    [...sameCwdResumeNames].some((sessionName) => sessionName !== trimmedName)
+  );
+  const selectedIsLocal = selectedHost?.adapter === "local-tmux-codex";
 
   useEffect(() => {
     if (enabledHosts.length === 0) {
@@ -36,30 +78,40 @@ export function SessionCreateForm({ hosts, disabled, onCreate }: Props) {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!selectedHost) return;
+    if (!selectedHost || atLiveSessionLimit) return;
     const trimmedName = name.trim();
     onCreate({
       hostId: selectedHost.id,
       cwd,
       ...(trimmedName ? { name: trimmedName } : {}),
       size: { cols: 120, rows: 32 }
+    }, {
+      resumeMode: resumePrevious ? "auto" : "fresh"
     });
     setName("");
   };
 
+  const limitMessage = maxLiveSessionsMessage(maxLiveSessions);
+
   return (
     <form className="session-form" onSubmit={submit} aria-label="Start a Codex terminal session">
+      <div className="session-form-status">
+        <span className={atLiveSessionLimit ? "live-count at-limit" : "live-count"}>
+          Live sessions: {liveSessionCount} / {maxLiveSessions}
+        </span>
+        {atLiveSessionLimit ? <span id="session-limit-message">{limitMessage}</span> : null}
+      </div>
       <div className="session-form-fields">
         <label>
-          Host
+          Host/Target
           <select
             value={selectedHost?.id ?? ""}
             onChange={(event) => onHostChange(event.target.value)}
-            disabled={disabled || enabledHosts.length === 0}
+            disabled={disabled || atLiveSessionLimit || enabledHosts.length === 0}
             aria-describedby={selectedHost ? "selected-host-summary" : undefined}
           >
             {enabledHosts.map((host) => (
-              <option key={host.id} value={host.id}>{host.label} ({host.adapter})</option>
+              <option key={host.id} value={host.id}>{host.label} ({host.adapter === "local-tmux-codex" ? "local project" : host.adapter})</option>
             ))}
           </select>
         </label>
@@ -68,8 +120,8 @@ export function SessionCreateForm({ hosts, disabled, onCreate }: Props) {
           <input
             value={cwd}
             onChange={(event) => setCwd(event.target.value)}
-            disabled={disabled || !selectedHost}
-            placeholder={selectedHost?.defaultCwd ?? "/absolute/project/path"}
+            disabled={disabled || atLiveSessionLimit || !selectedHost}
+            placeholder={selectedHost?.defaultCwd ?? (selectedIsLocal ? "/Users/you/Projects/codex-mux" : "/home/opc/projects")}
             aria-label="Working directory"
           />
         </label>
@@ -78,21 +130,172 @@ export function SessionCreateForm({ hosts, disabled, onCreate }: Props) {
           <input
             value={name}
             onChange={(event) => setName(event.target.value)}
-            placeholder="optional"
-            disabled={disabled || !selectedHost}
+            placeholder="stable-session-name"
+            disabled={disabled || atLiveSessionLimit || !selectedHost}
             aria-label="Optional session name"
           />
         </label>
-        <button type="submit" disabled={disabled || !selectedHost}>Start session</button>
+        <label className="checkbox-label resume-toggle">
+          <input
+            type="checkbox"
+            checked={resumePrevious}
+            onChange={(event) => setResumePrevious(event.target.checked)}
+            disabled={disabled || atLiveSessionLimit || !selectedHost}
+          />
+          Resume previous Codex conversation if available
+        </label>
+        <button type="submit" disabled={startDisabled} aria-describedby={atLiveSessionLimit ? "session-limit-message" : undefined}>
+          Start session
+        </button>
+      </div>
+      <div className="resume-indicator" aria-live="polite">
+        {trimmedName
+          ? matchingResume
+            ? (
+                <>
+                  {matchingResume.strategy === "last-in-cwd"
+                    ? <>Resume available via <code>{matchingResume.displayResumeCommand ?? "codex resume --last"}</code></>
+                    : <>{matchingResume.source === "external-import" || matchingResume.source === "manual-ui" || matchingResume.source === "manual-cli" ? "External resume ID available" : "Resume available"} for <code>{trimmedName}</code>{matchingResume.resumeArgPreview ? <> · <code>{matchingResume.resumeArgPreview}</code></> : null}</>}
+                  {showLastInCwdCaution ? <span>Resume uses the latest Codex session in this remote CWD.</span> : null}
+                </>
+              )
+            : <>No resume memory for <code>{trimmedName}</code></>
+          : "Name the session to enable resume memory."}
+        {!resumePrevious ? <span>Start fresh selected.</span> : null}
       </div>
       {selectedHost ? (
         <div id="selected-host-summary" className="host-summary">
+          {selectedHost.connectionSummary ? <span>{selectedHost.connectionSummary}</span> : null}
+          {selectedIsLocal
+            ? <span>CWD is an allowlisted local macOS path such as <code>/Users/you/Projects/codex-mux</code>.</span>
+            : <span>CWD is a remote Linux path such as <code>/home/opc</code> or <code>/home/opc/projects</code>.</span>}
           <span>Default: <code>{selectedHost.defaultCwd}</code></span>
           <span>Allowed: <code>{selectedHost.allowedCwds.join(", ")}</code></span>
         </div>
       ) : (
         <div className="host-summary">No enabled hosts are available.</div>
       )}
+      {preflightFailure ? (
+        <PreflightFailurePanel
+          failure={preflightFailure}
+          startAnywayDisabled={atLiveSessionLimit}
+          onDismiss={onDismissPreflight}
+          onStartAnyway={onStartAnyway}
+        />
+      ) : null}
     </form>
   );
+}
+
+function PreflightFailurePanel({
+  failure,
+  startAnywayDisabled,
+  onDismiss,
+  onStartAnyway
+}: {
+  failure: PreflightFailure;
+  startAnywayDisabled: boolean;
+  onDismiss(): void;
+  onStartAnyway(): void;
+}) {
+  const failedChecks = failure.result.checks.filter((check) => check.status === "fail");
+  const primaryMessage = preflightPrimaryMessage(failedChecks[0], failure.message);
+  const commands = preflightCommands(failedChecks);
+
+  return (
+    <section className="preflight-panel" aria-live="polite" aria-label="Session preflight failed">
+      <div className="preflight-header">
+        <div>
+          <strong>{primaryMessage}</strong>
+          <p>
+            Host <code>{failure.result.hostId}</code>, cwd <code>{failure.result.cwd}</code>
+          </p>
+        </div>
+        <button type="button" onClick={onDismiss}>Dismiss</button>
+      </div>
+
+      {failedChecks.length > 0 ? (
+        <div className="preflight-checks">
+          {failedChecks.map((check) => (
+            <div key={`${check.name}-${check.category}`} className="preflight-check">
+              <span>{check.name}</span>
+              <code>{check.category}</code>
+              <p>{preflightPrimaryMessage(check, check.message)}</p>
+              <p>{check.remediation}</p>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {commands.length > 0 ? (
+        <div className="preflight-commands">
+          {commands.map((command) => (
+            <CopyCommand key={command.label} label={command.label} command={command.command} />
+          ))}
+        </div>
+      ) : null}
+
+      {failedChecks.some((check) => check.category === "remote-codex-missing") ? (
+        <p className="preflight-note">
+          Codex must be installed and authenticated on the remote host. codex-mux does not store OpenAI credentials.
+        </p>
+      ) : null}
+
+      <div className="preflight-actions">
+        <span>Owner override: starting anyway may open a terminal that exits immediately with the same remote error.</span>
+        <button type="button" className="danger" onClick={onStartAnyway} disabled={startAnywayDisabled}>Start anyway</button>
+      </div>
+    </section>
+  );
+}
+
+function CopyCommand({ label, command }: { label: string; command: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    await navigator.clipboard.writeText(command);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1200);
+  };
+
+  return (
+    <div className="copy-command">
+      <div>
+        <span>{label}</span>
+        <code>{command}</code>
+      </div>
+      <button type="button" onClick={copy}>{copied ? "Copied" : "Copy"}</button>
+    </div>
+  );
+}
+
+function preflightPrimaryMessage(check: HostDiagnosticCheck | undefined, fallback: string): string {
+  if (check?.category === "remote-tmux-missing") {
+    return "SSH connected, but tmux is not installed or not on PATH on the remote host.";
+  }
+  if (check?.category === "remote-codex-missing") {
+    return "SSH connected, but Codex CLI is not installed or not on PATH on the remote host.";
+  }
+  if (check?.category === "remote-cwd-missing") {
+    return "The CWD must be a remote Linux path such as /home/opc or /home/opc/projects, not a Mac path like /Users/name/Projects.";
+  }
+  return fallback;
+}
+
+function preflightCommands(checks: HostDiagnosticCheck[]): Array<{ label: string; command: string }> {
+  const categories = new Set(checks.map((check) => check.category));
+  const commands: Array<{ label: string; command: string }> = [];
+  if (categories.has("remote-tmux-missing")) {
+    commands.push(
+      { label: "Install tmux with dnf", command: "sudo dnf install -y tmux" },
+      { label: "Install tmux with yum", command: "sudo yum install -y tmux" },
+      { label: "Install tmux with apt", command: "sudo apt update && sudo apt install -y tmux" }
+    );
+  }
+  if (categories.has("remote-codex-missing")) {
+    commands.push(
+      { label: "Check Codex CLI", command: "command -v codex && codex --version" },
+      { label: "Install Codex CLI", command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh" }
+    );
+  }
+  return commands;
 }

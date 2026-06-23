@@ -1,7 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import type { RawData } from "ws";
-import type { ClientToServerMessage, ServerToClientMessage } from "@codex-mux/shared/protocol";
+import type { ClientToServerMessage, HostDiagnosticResult, ServerToClientMessage } from "@codex-mux/shared/protocol";
 import { isTerminalSize } from "@codex-mux/shared/protocol";
 import type { OwnerTokenAuth } from "../auth/ownerToken.js";
 import type { SessionManager } from "../sessions/SessionManager.js";
@@ -28,17 +28,36 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
 
     send(options.sessionManager.hello());
 
-    ws.on("message", (raw) => {
+    const handleMessage = async (raw: RawData) => {
       try {
         const message = parseClientMessage(raw, { maxInputBytes: options.maxInputBytes });
         switch (message.type) {
           case "createSession": {
+            if (!message.skipPreflight) {
+              const preflight = await options.sessionManager.preflightCreate({
+                hostId: message.hostId,
+                cwd: message.cwd,
+                actor: "local-owner"
+              });
+              if (preflight && !preflight.ok) {
+                send({
+                  type: "error",
+                  requestId: message.requestId,
+                  code: "preflight_failed",
+                  message: preflightFailureMessage(preflight),
+                  preflight
+                });
+                break;
+              }
+            }
             const session = options.sessionManager.create({
               hostId: message.hostId,
               cwd: message.cwd,
               ...(message.name === undefined ? {} : { name: message.name }),
               size: message.size,
-              actor: "local-owner"
+              actor: "local-owner",
+              preflightSkipped: message.skipPreflight === true,
+              resumeMode: message.resumeMode ?? "auto"
             }, send);
             attached.add(session.id);
             send({ type: "sessionCreated", requestId: message.requestId, session });
@@ -67,9 +86,51 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
             }
             attached.delete(message.sessionId);
             break;
+          case "requestSaveAndCloseSession": {
+            const session = options.sessionManager.requestSaveAndClose(message.sessionId, "local-owner", message.requestId);
+            send({ type: "sessionUpdated", session });
+            break;
+          }
+          case "deleteSession": {
+            const result = options.sessionManager.deleteSession(message.sessionId, "local-owner", message.mode, message.requestId);
+            if (result.deleted) {
+              attached.delete(message.sessionId);
+              send({ type: "sessionDeleted", requestId: message.requestId, sessionId: message.sessionId });
+            } else if (result.session) {
+              send({ type: "sessionUpdated", session: result.session });
+            }
+            break;
+          }
           case "terminateSession": {
             const session = options.sessionManager.terminate(message.sessionId, "local-owner");
             send({ type: "sessionUpdated", session });
+            break;
+          }
+          case "clearFailedSessions": {
+            const sessionIds = options.sessionManager.clearFailedSessions("local-owner");
+            for (const sessionId of sessionIds) attached.delete(sessionId);
+            send({ type: "sessionsCleared", requestId: message.requestId, sessionIds });
+            break;
+          }
+          case "clearEndedSessions": {
+            const sessionIds = options.sessionManager.clearEndedSessions("local-owner");
+            for (const sessionId of sessionIds) attached.delete(sessionId);
+            send({ type: "sessionsCleared", requestId: message.requestId, sessionIds });
+            break;
+          }
+          case "forgetResumeMemory": {
+            const memory = options.sessionManager.forgetResumeMemory({
+              hostId: message.hostId,
+              cwd: message.cwd,
+              sessionName: message.sessionName,
+              actor: "local-owner"
+            });
+            if (memory) send({ type: "resumeMemoryUpdated", memory });
+            send({ type: "resumeMemoryList", requestId: message.requestId, memory: options.sessionManager.listResumeMemory() });
+            break;
+          }
+          case "listResumeMemory": {
+            send({ type: "resumeMemoryList", requestId: message.requestId, memory: options.sessionManager.listResumeMemory() });
             break;
           }
           case "ping":
@@ -79,6 +140,10 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
       } catch (error) {
         send({ type: "error", code: "bad_request", message: toErrorMessage(error) });
       }
+    };
+
+    ws.on("message", (raw) => {
+      void handleMessage(raw);
     });
 
     ws.on("close", () => {
@@ -147,19 +212,39 @@ export function parseClientMessage(raw: RawData | string, limits: ClientMessageL
       if (typeof parsed.cwd !== "string") throw new Error("cwd is required");
       if (!isTerminalSize(parsed.size)) throw new Error("valid terminal size is required");
       if (parsed.name !== undefined && typeof parsed.name !== "string") throw new Error("name must be a string");
-      return parsed as ClientToServerMessage;
+      if (parsed.skipPreflight !== undefined && typeof parsed.skipPreflight !== "boolean") throw new Error("skipPreflight must be a boolean");
+      if (parsed.resumeMode !== undefined && parsed.resumeMode !== "auto" && parsed.resumeMode !== "fresh") throw new Error("resumeMode must be auto or fresh");
+      return {
+        type: "createSession",
+        requestId: parsed.requestId,
+        hostId: parsed.hostId,
+        cwd: parsed.cwd,
+        ...(parsed.name === undefined ? {} : { name: parsed.name }),
+        size: parsed.size,
+        ...(parsed.skipPreflight === undefined ? {} : { skipPreflight: parsed.skipPreflight }),
+        ...(parsed.resumeMode === undefined ? {} : { resumeMode: parsed.resumeMode })
+      };
     case "attachSession":
       if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
       if (!isTerminalSize(parsed.size)) throw new Error("valid terminal size is required");
-      return parsed as ClientToServerMessage;
+      return {
+        type: "attachSession",
+        requestId: parsed.requestId,
+        sessionId: parsed.sessionId,
+        size: parsed.size
+      };
     case "input":
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
       if (typeof parsed.data !== "string") throw new Error("data is required");
       if (Buffer.byteLength(parsed.data, "utf8") > limits.maxInputBytes) {
         throw new Error(`input data exceeds ${limits.maxInputBytes} bytes`);
       }
-      return parsed as ClientToServerMessage;
+      return {
+        type: "input",
+        sessionId: parsed.sessionId,
+        data: parsed.data
+      };
     case "resize":
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
       if (!isTerminalSize(parsed.size)) {
@@ -169,20 +254,87 @@ export function parseClientMessage(raw: RawData | string, limits: ClientMessageL
           reason: "valid terminal size is required"
         };
       }
-      return parsed as ClientToServerMessage;
+      return {
+        type: "resize",
+        sessionId: parsed.sessionId,
+        size: parsed.size
+      };
     case "detachSession":
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
-      return parsed as ClientToServerMessage;
+      return {
+        type: "detachSession",
+        sessionId: parsed.sessionId
+      };
+    case "requestSaveAndCloseSession":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
+      return {
+        type: "requestSaveAndCloseSession",
+        requestId: parsed.requestId,
+        sessionId: parsed.sessionId
+      };
+    case "deleteSession":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
+      if (parsed.mode !== "delete-card" && parsed.mode !== "save-close-delete") throw new Error("delete mode is required");
+      return {
+        type: "deleteSession",
+        requestId: parsed.requestId,
+        sessionId: parsed.sessionId,
+        mode: parsed.mode
+      };
     case "terminateSession":
       if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
-      return parsed as ClientToServerMessage;
+      return {
+        type: "terminateSession",
+        requestId: parsed.requestId,
+        sessionId: parsed.sessionId
+      };
+    case "clearFailedSessions":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      return {
+        type: "clearFailedSessions",
+        requestId: parsed.requestId
+      };
+    case "clearEndedSessions":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      return {
+        type: "clearEndedSessions",
+        requestId: parsed.requestId
+      };
+    case "forgetResumeMemory":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      if (typeof parsed.hostId !== "string") throw new Error("hostId is required");
+      if (typeof parsed.cwd !== "string") throw new Error("cwd is required");
+      if (typeof parsed.sessionName !== "string") throw new Error("sessionName is required");
+      return {
+        type: "forgetResumeMemory",
+        requestId: parsed.requestId,
+        hostId: parsed.hostId,
+        cwd: parsed.cwd,
+        sessionName: parsed.sessionName
+      };
+    case "listResumeMemory":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      return {
+        type: "listResumeMemory",
+        requestId: parsed.requestId
+      };
     case "ping":
       if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
-      return parsed as ClientToServerMessage;
+      return {
+        type: "ping",
+        requestId: parsed.requestId
+      };
     default:
       throw new Error(`Unsupported message type: ${(parsed as { type: string }).type}`);
   }
+}
+
+function preflightFailureMessage(result: HostDiagnosticResult): string {
+  const failed = result.checks.find((check) => check.status === "fail");
+  return failed?.message ?? "Session preflight failed.";
 }
 
 function rawToString(raw: RawData | string): string {

@@ -1,9 +1,37 @@
-import { isLoopbackBindHost, loadEnv, resolvedHostsFile, runtimeMode } from "./config/env.js";
+import { isLoopbackBindHost, loadEnv, resolvedHostsFile, resolvedSshKeysFile, runtimeMode } from "./config/env.js";
 import { buildApp } from "./app.js";
 
 try {
   const env = loadEnv();
   const app = await buildApp(env);
+  let shuttingDown = false;
+
+  async function shutdown(signal: NodeJS.Signals): Promise<void> {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`codex-mux received ${signal}; shutting down local server without deleting state.`);
+    const forceTimer = setTimeout(() => {
+      console.error("codex-mux shutdown timed out.");
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+    try {
+      await app.close();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch (error) {
+      clearTimeout(forceTimer);
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+  }
+
+  process.once("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
+  process.once("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
 
   await app.listen({ host: env.CODEX_MUX_HOST, port: env.CODEX_MUX_PORT });
   printStartupSummary(env);
@@ -21,6 +49,7 @@ function printStartupSummary(env: ReturnType<typeof loadEnv>): void {
     `  port: ${env.CODEX_MUX_PORT}`,
     `  public origin: ${env.CODEX_MUX_PUBLIC_ORIGIN}`,
     `  hosts file: ${resolvedHostsFile(env)}`,
+    `  ssh keys file: ${resolvedSshKeysFile(env)}`,
     `  local URL: http://${env.CODEX_MUX_HOST}:${env.CODEX_MUX_PORT}`
   ].join("\n"));
 }

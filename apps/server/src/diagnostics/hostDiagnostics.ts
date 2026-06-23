@@ -1,24 +1,30 @@
+import fs from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type {
+  HostDiagnosticCategory,
+  HostDiagnosticCheck,
+  HostDiagnosticCheckName,
+  HostDiagnosticResult
+} from "@codex-mux/shared/protocol";
 import type { HostConfig, HostRegistry } from "../config/hostRegistry.js";
-import { buildSshBaseArgs } from "../sessions/adapters/SshTmuxCodexAdapter.js";
-import { assertSafeSshAlias, parseCodexCommand, shellQuote } from "../utils/safeNames.js";
+import { buildSshBaseArgs, buildSshTargetArgs, resolveSshExecutable } from "../sessions/adapters/SshTmuxCodexAdapter.js";
+import { parseCodexCommand, shellQuote } from "../utils/safeNames.js";
 
 const execFileAsync = promisify(execFile);
 const SSH_CHECK_TIMEOUT_MS = 15_000;
 
-export interface HostDiagnosticCheck {
-  name: "host-config" | "ssh-connect" | "tmux" | "codex" | "cwd";
-  ok: boolean;
+interface ClassifiedDiagnosticFailure {
+  category: HostDiagnosticCategory;
   message: string;
+  remediation: string;
 }
 
-export interface HostDiagnosticResult {
-  hostId: string;
-  adapter: HostConfig["adapter"];
-  cwd: string;
-  ok: boolean;
-  checks: HostDiagnosticCheck[];
+interface DiagnosticTarget {
+  host: string;
+  port: number;
+  user?: string;
+  keyId?: string;
 }
 
 export async function runHostDiagnostics(options: {
@@ -28,93 +34,393 @@ export async function runHostDiagnostics(options: {
   sshBatchMode: boolean;
 }): Promise<HostDiagnosticResult> {
   const host = options.hostRegistry.getEnabled(options.hostId);
-  const cwd = options.hostRegistry.assertAllowedCwd(host, options.cwd ?? host.defaultCwd);
-  const checks: HostDiagnosticCheck[] = [
-    {
-      name: "host-config",
-      ok: true,
-      message: "Host ID and cwd are server-side allowlisted"
-    }
-  ];
-
-  if (host.adapter === "mock") {
-    checks.push({
-      name: "ssh-connect",
-      ok: true,
-      message: "Mock host; SSH checks skipped"
-    });
+  const requestedCwd = options.cwd ?? host.defaultCwd;
+  const checks: HostDiagnosticCheck[] = [];
+  let cwd: string;
+  try {
+    cwd = options.hostRegistry.assertAllowedCwd(host, requestedCwd);
+    checks.push(passCheck("host-config", "Host ID and cwd are server-side allowlisted"));
+  } catch (error) {
+    cwd = safeRequestedCwd(requestedCwd);
+    const configCheck = failCheck("host-config", cwdFailure(error));
+    checks.push(configCheck);
+    checks.push(skippedCheck("ssh-connect", configCheck.category, "Skipped SSH connection check because host configuration preflight failed.", configCheck.remediation));
+    checks.push(...remoteSkippedChecks(configCheck));
     return {
       hostId: host.id,
       adapter: host.adapter,
       cwd,
-      ok: checks.every((check) => check.ok),
+      ok: false,
       checks
     };
   }
 
-  checks.push(await runSshCheck(host, options.sshBatchMode, "ssh-connect", "true", "SSH alias connected"));
-  checks.push(await runSshCheck(host, options.sshBatchMode, "tmux", "command -v tmux >/dev/null", "tmux found on remote PATH"));
-  checks.push(await runSshCheck(host, options.sshBatchMode, "codex", buildCodexExistsCommand(host.codexCommand), "codex executable found on remote"));
-  checks.push(await runSshCheck(host, options.sshBatchMode, "cwd", `test -d ${shellQuote(cwd)}`, "cwd exists on remote"));
+  if (host.adapter === "mock") {
+    checks.push(skippedCheck("ssh-connect", "unknown", "Mock host; SSH checks skipped", "No SSH remediation is needed for the mock adapter."));
+    return {
+      hostId: host.id,
+      adapter: host.adapter,
+      cwd,
+      ok: checks.every((check) => check.status !== "fail"),
+      checks
+    };
+  }
+
+  if (host.adapter === "local-tmux-codex") {
+    checks.push(skippedCheck("ssh-connect", "unknown", "Local Mac project target; SSH checks skipped.", "No SSH remediation is needed for local Mac project sessions."));
+    checks.push(await runLocalExecutableCheck("tmux", "tmux", "tmux found and executable on the local Mac"));
+    checks.push(await runLocalCodexCheck(host.codexCommand));
+    checks.push(runLocalCwdCheck(cwd));
+    return {
+      hostId: host.id,
+      adapter: host.adapter,
+      cwd,
+      ok: checks.every((check) => check.status !== "fail"),
+      checks
+    };
+  }
+
+  if (host.ssh) checks.push(runStructuredKeyCheck(host));
+  const connectCheck = await runSshCheck(host, options.sshBatchMode, "ssh-connect", "true", "SSH connection succeeded");
+  checks.push(connectCheck);
+  if (shouldSkipRemoteChecksAfterConnect(connectCheck)) {
+    checks.push(...remoteSkippedChecks(connectCheck));
+  } else {
+    checks.push(await runSshCheck(host, options.sshBatchMode, "tmux", buildExecutableExistsCommand("tmux"), "tmux found and executable on remote PATH"));
+    checks.push(await runSshCheck(host, options.sshBatchMode, "codex", buildCodexExistsCommand(host.codexCommand), "codex executable found on remote"));
+    checks.push(await runSshCheck(host, options.sshBatchMode, "cwd", `test -d ${shellQuote(cwd)}`, "cwd exists on remote"));
+  }
 
   return {
     hostId: host.id,
     adapter: host.adapter,
     cwd,
-    ok: checks.every((check) => check.ok),
+    ok: checks.every((check) => check.status !== "fail"),
     checks
   };
+}
+
+async function runLocalExecutableCheck(name: Extract<HostDiagnosticCheckName, "tmux" | "codex">, executable: string, successMessage: string): Promise<HostDiagnosticCheck> {
+  try {
+    if (executable.startsWith("/")) {
+      fs.accessSync(executable, fs.constants.X_OK);
+    } else {
+      await execFileAsync("/usr/bin/env", ["sh", "-lc", `command -v ${shellQuote(executable)} >/dev/null && test -x "$(command -v ${shellQuote(executable)})"`], {
+        timeout: SSH_CHECK_TIMEOUT_MS,
+        maxBuffer: 16 * 1024
+      });
+    }
+    return passCheck(name, successMessage);
+  } catch {
+    return failCheck(name, {
+      category: name === "tmux" ? "remote-tmux-missing" : "remote-codex-missing",
+      message: name === "tmux"
+        ? "tmux is not installed or not on PATH on this Mac."
+        : "Codex CLI is not installed or not on PATH on this Mac.",
+      remediation: name === "tmux"
+        ? "Install tmux locally, for example with Homebrew: brew install tmux."
+        : "Install and authenticate Codex CLI locally, then retry. codex-mux does not store OpenAI credentials."
+    });
+  }
+}
+
+async function runLocalCodexCheck(codexCommand: string): Promise<HostDiagnosticCheck> {
+  const [executable] = parseCodexCommand(codexCommand);
+  if (!executable) throw new Error("codexCommand executable is required");
+  return runLocalExecutableCheck("codex", executable, "codex executable found locally");
+}
+
+function runLocalCwdCheck(cwd: string): HostDiagnosticCheck {
+  try {
+    const stats = fs.lstatSync(cwd);
+    if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error("cwd must be a non-symlink local directory");
+    return passCheck("cwd", "cwd exists locally");
+  } catch (error) {
+    return failCheck("cwd", {
+      category: "remote-cwd-missing",
+      message: safeDiagnosticMessageFromError(error),
+      remediation: "Choose an allowlisted local project directory that exists on this Mac."
+    });
+  }
+}
+
+function runStructuredKeyCheck(host: HostConfig): HostDiagnosticCheck {
+  try {
+    const keyPath = host.ssh?.resolvedIdentityKeyPath;
+    if (!keyPath) throw new Error("Structured host is missing its resolved SSH key");
+    const stats = fs.lstatSync(keyPath);
+    if (stats.isSymbolicLink()) throw new Error("Configured SSH key must not be a symlink");
+    if (!stats.isFile()) throw new Error("Configured SSH key must be a regular file");
+    const mode = stats.mode & 0o777;
+    if ((mode & 0o077) !== 0) throw new Error(`Configured SSH key permissions must not allow group/other access; found 0${mode.toString(8)}`);
+    return passCheck("key", "SSH key exists with private permissions");
+  } catch (error) {
+    return failCheck("key", {
+      category: "key-permission",
+      message: safeDiagnosticMessageFromError(error),
+      remediation: "Confirm the saved key exists, is a regular file, is not a symlink, and is readable only by the local owner."
+    });
+  }
 }
 
 async function runSshCheck(
   host: HostConfig,
   sshBatchMode: boolean,
-  name: HostDiagnosticCheck["name"],
+  name: HostDiagnosticCheckName,
   remoteCommand: string,
   successMessage: string
 ): Promise<HostDiagnosticCheck> {
   try {
-    assertSafeSshAlias(host.sshAlias);
     const args = buildSshBaseArgs({ allocateTty: false, sshBatchMode });
-    args.push(host.sshAlias, remoteCommand);
-    await execFileAsync("ssh", args, {
+    args.push(...buildSshTargetArgs(host), remoteCommand);
+    await execFileAsync(resolveSshExecutable(), args, {
       timeout: SSH_CHECK_TIMEOUT_MS,
       maxBuffer: 16 * 1024
     });
-    return { name, ok: true, message: successMessage };
+    return passCheck(name, successMessage);
   } catch (error) {
-    return { name, ok: false, message: safeDiagnosticError(error) };
+    return failCheck(name, classifySshDiagnosticError(error, {
+      checkName: name,
+      target: diagnosticTarget(host)
+    }));
   }
 }
 
 function buildCodexExistsCommand(codexCommand: string): string {
   const [executable] = parseCodexCommand(codexCommand);
   if (!executable) throw new Error("codexCommand executable is required");
-  if (executable.startsWith("/")) return `test -x ${shellQuote(executable)}`;
-  return `command -v ${shellQuote(executable)} >/dev/null`;
+  return buildExecutableExistsCommand(executable);
 }
 
-function safeDiagnosticError(error: unknown): string {
+function buildExecutableExistsCommand(executable: string): string {
+  if (executable.startsWith("/")) return `test -x ${shellQuote(executable)}`;
+  return `resolved=$(command -v ${shellQuote(executable)} 2>/dev/null) && test -n "$resolved" && test -x "$resolved"`;
+}
+
+export function shouldSkipRemoteChecksAfterConnect(check: HostDiagnosticCheck): boolean {
+  return check.name === "ssh-connect" && check.status === "fail" && [
+    "network-timeout",
+    "connection-refused",
+    "host-key-verification",
+    "auth-failed",
+    "key-permission",
+    "ssh-binary-missing"
+  ].includes(check.category);
+}
+
+export function classifySshDiagnosticError(error: unknown, context: {
+  checkName: HostDiagnosticCheckName;
+  target: DiagnosticTarget;
+}): ClassifiedDiagnosticFailure {
   const candidate = error as Partial<Error> & {
     stderr?: unknown;
+    stdout?: unknown;
     code?: unknown;
     killed?: unknown;
     signal?: unknown;
   };
-  if (candidate.killed === true || candidate.signal === "SIGTERM") {
-    return `Timed out after ${SSH_CHECK_TIMEOUT_MS / 1000}s`;
+  const raw = rawDiagnosticMessage(error);
+  const sanitized = sanitizeDiagnosticMessage(raw);
+
+  if (candidate.code === "ENOENT") {
+    return {
+      category: "ssh-binary-missing",
+      message: "Local ssh executable was not found.",
+      remediation: "Install OpenSSH or ensure ssh is available on the backend PATH."
+    };
   }
 
-  const raw = typeof candidate.stderr === "string" && candidate.stderr.trim().length > 0
+  if (candidate.code === "EACCES") {
+    return {
+      category: "ssh-binary-missing",
+      message: "Local ssh executable could not be launched due to permissions.",
+      remediation: "Repair local OpenSSH permissions or install a working ssh executable."
+    };
+  }
+
+  if (candidate.killed === true || candidate.signal === "SIGTERM") {
+    return networkTimeoutFailure(context.target);
+  }
+
+  if (/operation timed out|connection timed out|connect to host .* timed out|no route to host|network is unreachable/i.test(raw)) {
+    return networkTimeoutFailure(context.target);
+  }
+
+  if (/connection refused/i.test(raw)) {
+    return {
+      category: "connection-refused",
+      message: `SSH reached ${context.target.host}:${context.target.port}, but the port refused the connection.`,
+      remediation: "Confirm the instance is running, sshd is listening, and OCI security rules allow the configured SSH port."
+    };
+  }
+
+  if (/host key verification failed|remote host identification has changed|no .* host key is known|offending .*key/i.test(raw)) {
+    return {
+      category: "host-key-verification",
+      message: "SSH host key verification failed.",
+      remediation: "Verify the host identity from a trusted source, then update the local known_hosts entry. Do not disable host key checking."
+    };
+  }
+
+  if (/unprotected private key file|permissions .* are too open|bad permissions|load key .*permission denied|identity file .* not accessible/i.test(raw)) {
+    return {
+      category: "key-permission",
+      message: sanitized,
+      remediation: "Fix the saved SSH key file permissions so only the local owner can read it, then retry the host test."
+    };
+  }
+
+  if (/permission denied|authentication failed|too many authentication failures|publickey/i.test(raw)) {
+    return {
+      category: "auth-failed",
+      message: "SSH authentication failed for the saved user and key.",
+      remediation: `Confirm the OCI instance has the matching public key for ${context.target.user ?? "the configured user"} and that the saved key id ${context.target.keyId ?? "or SSH alias"} is correct.`
+    };
+  }
+
+  const exitCode = typeof candidate.code === "number" ? candidate.code : undefined;
+  if (exitCode !== undefined && exitCode !== 255) {
+    if (context.checkName === "tmux") {
+      return {
+        category: "remote-tmux-missing",
+        message: "SSH connected, but tmux is not installed or not on PATH on the remote host.",
+        remediation: "Install tmux on the remote host with dnf, yum, or apt, or make the tmux executable available on the login shell PATH."
+      };
+    }
+    if (context.checkName === "codex") {
+      return {
+        category: "remote-codex-missing",
+        message: "SSH connected, but Codex CLI is not installed or not on PATH on the remote host.",
+        remediation: "Install Codex CLI on the remote host, authenticate it there, or update the saved codex command to an absolute codex executable path. codex-mux does not store OpenAI credentials."
+      };
+    }
+    if (context.checkName === "cwd") {
+      return {
+        category: "remote-cwd-missing",
+        message: "Remote cwd does not exist on the remote host.",
+        remediation: "The CWD must be a remote Linux path such as /home/opc or /home/opc/projects, not a Mac path like /Users/name/Projects. Create the directory remotely or update the saved host cwd."
+      };
+    }
+  }
+
+  return {
+    category: "unknown",
+    message: sanitized,
+    remediation: "Review the sanitized SSH diagnostic message and retry from Terminal with the manual command shown in the UI."
+  };
+}
+
+function passCheck(name: HostDiagnosticCheckName, message: string): HostDiagnosticCheck {
+  return {
+    name,
+    ok: true,
+    status: "pass",
+    category: "unknown",
+    message,
+    remediation: "No action required."
+  };
+}
+
+function failCheck(name: HostDiagnosticCheckName, failure: ClassifiedDiagnosticFailure): HostDiagnosticCheck {
+  return {
+    name,
+    ok: false,
+    status: "fail",
+    category: failure.category,
+    message: failure.message,
+    remediation: failure.remediation
+  };
+}
+
+function skippedCheck(
+  name: HostDiagnosticCheckName,
+  category: HostDiagnosticCategory,
+  message: string,
+  remediation: string
+): HostDiagnosticCheck {
+  return {
+    name,
+    ok: true,
+    status: "skipped",
+    category,
+    message,
+    remediation
+  };
+}
+
+function remoteSkippedChecks(connectCheck: HostDiagnosticCheck): HostDiagnosticCheck[] {
+  const reason = connectCheck.name === "ssh-connect" ? "SSH connection preflight failed" : "host configuration preflight failed";
+  return (["tmux", "codex", "cwd"] as const).map((name) => skippedCheck(
+    name,
+    connectCheck.category,
+    `Skipped ${name} check because ${reason}.`,
+    connectCheck.remediation
+  ));
+}
+
+function networkTimeoutFailure(target: DiagnosticTarget): ClassifiedDiagnosticFailure {
+  const message = `The Mac cannot reach ${target.host}:${target.port}. Check OCI public IP, security list or NSG ingress rule, route table, internet gateway, instance state, and local network/VPN.`;
+  return {
+    category: "network-timeout",
+    message,
+    remediation: message
+  };
+}
+
+function cwdFailure(error: unknown): ClassifiedDiagnosticFailure {
+  const details = safeDiagnosticMessageFromError(error);
+  return {
+    category: "remote-cwd-missing",
+    message: "Remote cwd is invalid or outside the server-side allowlist.",
+    remediation: `The CWD must be a remote Linux path such as /home/opc or /home/opc/projects, not a Mac path like /Users/name/Projects. Choose an allowlisted remote cwd. ${details}`
+  };
+}
+
+function safeRequestedCwd(cwd: string): string {
+  return cwd
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200) || "/";
+}
+
+function diagnosticTarget(host: HostConfig): DiagnosticTarget {
+  if (host.ssh) {
+    return {
+      host: host.ssh.host,
+      port: host.ssh.port,
+      user: host.ssh.user,
+      keyId: host.ssh.identityKeyId
+    };
+  }
+  return {
+    host: host.sshAlias ?? host.id,
+    port: 22
+  };
+}
+
+function safeDiagnosticMessageFromError(error: unknown): string {
+  return sanitizeDiagnosticMessage(rawDiagnosticMessage(error));
+}
+
+function rawDiagnosticMessage(error: unknown): string {
+  const candidate = error as Partial<Error> & {
+    stderr?: unknown;
+    stdout?: unknown;
+  };
+  return typeof candidate.stderr === "string" && candidate.stderr.trim().length > 0
     ? candidate.stderr
+    : typeof candidate.stdout === "string" && candidate.stdout.trim().length > 0
+      ? candidate.stdout
     : error instanceof Error
       ? error.message
       : String(error);
-  return sanitizeDiagnosticMessage(raw);
 }
 
 function sanitizeDiagnosticMessage(value: string): string {
   return value
+    .replace(/(?:\/[^\s'"`]+)*\/\.local\/ssh-keys\/[^\s'"`]+/g, "<managed-ssh-key>")
+    .replace(/(?:\/[^\s'"`]+)*\/\.ssh\/[^\s'"`]+/g, "<ssh-user-file>")
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()

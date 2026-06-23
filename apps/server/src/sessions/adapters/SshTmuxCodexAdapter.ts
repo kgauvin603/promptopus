@@ -1,7 +1,26 @@
-import { spawn as spawnProcess } from "node:child_process";
+import { spawn as spawnProcess, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import type { ResumeStrategy } from "@codex-mux/shared/protocol";
 import type { HostConfig } from "../../config/hostRegistry.js";
-import { assertSafeSshAlias, normalizeRemotePath, parseCodexCommand, sanitizeTmuxName, shellQuote } from "../../utils/safeNames.js";
+import {
+  assertSafeHostAddress,
+  assertSafeSshAlias,
+  assertSafeUnixUser,
+  normalizeRemotePath,
+  parseCodexCommand,
+  sanitizeTmuxName,
+  shellQuote
+} from "../../utils/safeNames.js";
+import { parseSafeResumeArg } from "../codexResume.js";
 import type { TerminalExit, TerminalProcess } from "../TerminalProcess.js";
+
+export type CodexResumeLaunch =
+  | { strategy: Extract<ResumeStrategy, "session-id">; resumeArg: string }
+  | { strategy: Extract<ResumeStrategy, "last-in-cwd"> };
+
+type CodexResumeLaunchInput = string | CodexResumeLaunch | undefined;
+
+type SaveCloseCommand = "/quit" | "/exit";
 
 interface NodePtyModule {
   spawn(file: string, args: string[], options: {
@@ -20,6 +39,18 @@ interface NodePtyModule {
   };
 }
 
+interface RuntimeTerminalProcess {
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  kill(signal?: string): void;
+  onData(callback: (data: string) => void): void;
+  onExit(callback: (event: { exitCode: number; signal?: number | string }) => void): void;
+}
+
+interface SshProcessLaunch {
+  process: RuntimeTerminalProcess;
+}
+
 export interface SshTmuxOptions {
   host: HostConfig;
   cwd: string;
@@ -28,6 +59,8 @@ export interface SshTmuxOptions {
   rows: number;
   sshBatchMode: boolean;
   mode: SshTmuxStartMode;
+  resume?: CodexResumeLaunchInput;
+  resumeArg?: string;
 }
 
 interface SshTmuxArgsOptions {
@@ -36,6 +69,8 @@ interface SshTmuxArgsOptions {
   tmuxName: string;
   sshBatchMode: boolean;
   mode: SshTmuxStartMode;
+  resume?: CodexResumeLaunchInput;
+  resumeArg?: string;
 }
 
 export type SshTmuxStartMode = "create-or-attach" | "attach-existing";
@@ -43,45 +78,68 @@ export type SshTmuxStartMode = "create-or-attach" | "attach-existing";
 export class SshTmuxCodexProcess implements TerminalProcess {
   private readonly dataCallbacks = new Set<(data: string) => void>();
   private readonly exitCallbacks = new Set<(exit: TerminalExit) => void>();
-  private ptyProcess: Awaited<ReturnType<NodePtyModule["spawn"]>> | undefined;
+  private terminalProcess: RuntimeTerminalProcess | undefined;
   private bufferedWrites: string[] = [];
   private pendingResize: { cols: number; rows: number } | undefined;
+  private lastSize: { cols: number; rows: number };
   private closed = false;
 
   constructor(private readonly options: SshTmuxOptions) {
+    this.lastSize = { cols: options.cols, rows: options.rows };
     void this.start();
   }
 
   write(data: string): void {
     if (this.closed) return;
-    if (!this.ptyProcess) {
+    if (!this.terminalProcess) {
       this.bufferedWrites.push(data);
       return;
     }
-    this.ptyProcess.write(data);
+    this.terminalProcess.write(data);
   }
 
   resize(cols: number, rows: number): void {
     if (this.closed) return;
-    if (!this.ptyProcess) {
+    if (!isSupportedTerminalSize(cols, rows)) return;
+    if (sameTerminalSize(this.lastSize, { cols, rows })) return;
+    this.lastSize = { cols, rows };
+    if (!this.terminalProcess) {
       this.pendingResize = { cols, rows };
       return;
     }
-    this.ptyProcess.resize(cols, rows);
-    this.resizeRemoteTmuxSession(cols, rows);
+    this.terminalProcess.resize(cols, rows);
   }
 
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
-    this.ptyProcess?.kill();
+    this.terminalProcess?.kill();
   }
 
   kill(): void {
     if (this.closed) return;
     this.closed = true;
     this.killRemoteTmuxSession();
-    this.ptyProcess?.kill();
+    this.terminalProcess?.kill();
+  }
+
+  async sendSaveCloseCommand(command: SaveCloseCommand): Promise<boolean> {
+    if (this.closed) return false;
+    return this.runControlSshCommand(buildSshTmuxSendKeysArgs({
+      host: this.options.host,
+      tmuxName: this.options.tmuxName,
+      sshBatchMode: this.options.sshBatchMode,
+      command
+    }));
+  }
+
+  async isSessionRunning(): Promise<boolean> {
+    if (this.closed) return false;
+    return this.runControlSshCommand(buildSshTmuxHasSessionArgs({
+      host: this.options.host,
+      tmuxName: this.options.tmuxName,
+      sshBatchMode: this.options.sshBatchMode
+    }));
   }
 
   onData(callback: (data: string) => void): void {
@@ -94,42 +152,38 @@ export class SshTmuxCodexProcess implements TerminalProcess {
 
   private async start(): Promise<void> {
     try {
-      const nodePty = (await import("node-pty")) as unknown as NodePtyModule;
-      const { host, cwd, tmuxName, cols, rows, sshBatchMode, mode } = this.options;
-      const args = buildSshTmuxCodexArgs({ host, cwd, tmuxName, sshBatchMode, mode });
+      const { host, cwd, tmuxName, cols, rows, sshBatchMode, mode, resume, resumeArg } = this.options;
+      const sshExecutable = resolveSshExecutable();
+      const args = buildSshTmuxCodexArgs({
+        host,
+        cwd,
+        tmuxName,
+        sshBatchMode,
+        mode,
+        ...(resume === undefined && resumeArg === undefined ? {} : { resume: resume ?? resumeArg })
+      });
       const remoteCommand = args[args.length - 1] ?? "";
 
       if (this.closed) return;
-      this.emit(`\x1b[90mconnecting: ssh ${host.sshAlias} ${remoteCommand}\x1b[0m\r\n`);
-      this.ptyProcess = nodePty.spawn("ssh", args, {
-        name: "xterm-256color",
-        cols,
-        rows,
-        cwd: process.cwd(),
-        env: {
-          ...process.env,
-          TERM: "xterm-256color"
-        }
-      });
+      this.emit(`\x1b[90mconnecting: ${sshExecutable} ${sshDisplayTarget(host)} ${remoteCommand}\x1b[0m\r\n`);
+      const launchSize = this.consumePendingResize() ?? { cols, rows };
+      const launch = await this.launchSshProcess(sshExecutable, args, launchSize.cols, launchSize.rows);
+      this.terminalProcess = launch.process;
       if (this.closed) {
-        this.ptyProcess.kill();
+        this.terminalProcess.kill();
         return;
       }
-      this.ptyProcess.onData((data) => this.emit(data));
-      this.ptyProcess.onExit((event) => {
+      this.terminalProcess.onData((data) => this.emit(data));
+      this.terminalProcess.onExit((event) => {
         this.closed = true;
         const signal = event.signal == null ? null : String(event.signal);
         for (const callback of this.exitCallbacks) callback({ exitCode: event.exitCode, signal });
       });
-      if (this.pendingResize) {
-        this.ptyProcess.resize(this.pendingResize.cols, this.pendingResize.rows);
-        this.resizeRemoteTmuxSession(this.pendingResize.cols, this.pendingResize.rows);
-        this.pendingResize = undefined;
-      }
-      for (const data of this.bufferedWrites) this.ptyProcess.write(data);
+      this.applyPendingResize();
+      for (const data of this.bufferedWrites) this.terminalProcess.write(data);
       this.bufferedWrites = [];
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = safeSshStartupError(error);
       this.emit(`\r\n\x1b[31mfailed to start SSH tmux Codex adapter: ${message}\x1b[0m\r\n`);
       for (const callback of this.exitCallbacks) callback({ exitCode: 1, signal: null });
     }
@@ -139,10 +193,57 @@ export class SshTmuxCodexProcess implements TerminalProcess {
     for (const callback of this.dataCallbacks) callback(data);
   }
 
+  private consumePendingResize(): { cols: number; rows: number } | undefined {
+    const pendingResize = this.pendingResize;
+    this.pendingResize = undefined;
+    return pendingResize;
+  }
+
+  private applyPendingResize(): void {
+    const pendingResize = this.consumePendingResize();
+    if (!pendingResize || !this.terminalProcess) return;
+    this.terminalProcess.resize(pendingResize.cols, pendingResize.rows);
+  }
+
+  private async launchSshProcess(file: string, args: string[], cols: number, rows: number): Promise<SshProcessLaunch> {
+    const options = {
+      cwd: process.cwd(),
+      env: sshProcessEnv()
+    };
+
+    try {
+      const nodePty = (await import("node-pty")) as unknown as NodePtyModule;
+      return {
+        process: nodePty.spawn(file, args, {
+          name: "xterm-256color",
+          cols,
+          rows,
+          ...options
+        })
+      };
+    } catch (error) {
+      if (!shouldFallbackToPipedSsh(error)) throw error;
+      if (!isPipedSshFallbackEnabled()) {
+        throw new Error(
+          `${safeSshStartupError(error)}; production SSH sessions require node-pty. ` +
+          "Run npm rebuild node-pty, or set CODEX_MUX_ALLOW_PIPED_SSH_FALLBACK=true to use degraded piped SSH without resize support."
+        );
+      }
+      this.emit(
+        `\x1b[33mlocal pseudo-terminal unavailable: ${safeSshStartupError(error)}; ` +
+        "falling back to degraded piped SSH; terminal resize is unsupported\x1b[0m\r\n"
+      );
+      return {
+        process: new PipedSshTerminalProcess(file, args, options)
+      };
+    }
+  }
+
   private killRemoteTmuxSession(): void {
     const { host, tmuxName, sshBatchMode } = this.options;
+    const sshExecutable = resolveSshExecutable();
     const args = buildSshTmuxKillSessionArgs({ host, tmuxName, sshBatchMode });
-    const child = spawnProcess("ssh", args, {
+    const child = spawnProcess(sshExecutable, args, {
       cwd: process.cwd(),
       env: {
         ...process.env,
@@ -165,54 +266,136 @@ export class SshTmuxCodexProcess implements TerminalProcess {
     });
   }
 
-  private resizeRemoteTmuxSession(cols: number, rows: number): void {
-    const { host, tmuxName, sshBatchMode } = this.options;
-    let args: string[];
-    try {
-      args = buildSshTmuxResizeSessionArgs({ host, tmuxName, sshBatchMode, cols, rows });
-    } catch (error) {
-      this.emit(`\r\n\x1b[31mfailed to build remote tmux resize command: ${error instanceof Error ? error.message : String(error)}\x1b[0m\r\n`);
-      return;
-    }
-
-    const child = spawnProcess("ssh", args, {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        TERM: "xterm-256color"
-      },
-      stdio: ["ignore", "ignore", "pipe"]
-    });
-
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (data: string) => this.emit(data));
-    child.on("error", (error) => {
-      this.emit(`\r\n\x1b[31mfailed to request remote tmux resize: ${error.message}\x1b[0m\r\n`);
+  private runControlSshCommand(args: string[]): Promise<boolean> {
+    return new Promise((resolve) => {
+      const child = spawnProcess(resolveSshExecutable(), args, {
+        cwd: process.cwd(),
+        env: sshProcessEnv(),
+        stdio: ["ignore", "ignore", "ignore"]
+      });
+      const timeout = setTimeout(() => {
+        child.kill();
+        resolve(false);
+      }, 10_000);
+      timeout.unref();
+      child.on("error", () => {
+        clearTimeout(timeout);
+        resolve(false);
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timeout);
+        resolve(code === 0);
+      });
     });
   }
 }
 
+class PipedSshTerminalProcess implements RuntimeTerminalProcess {
+  private readonly child: ChildProcess;
+  private readonly dataCallbacks = new Set<(data: string) => void>();
+  private readonly exitCallbacks = new Set<(event: { exitCode: number; signal?: number | string }) => void>();
+  private pendingOutput: string[] = [];
+  private pendingExit: { exitCode: number; signal?: number | string } | undefined;
+  private exited = false;
+
+  constructor(file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
+    this.child = spawnProcess(file, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    this.child.stdout?.setEncoding("utf8");
+    this.child.stderr?.setEncoding("utf8");
+    this.child.stdout?.on("data", (data: string) => this.emit(data));
+    this.child.stderr?.on("data", (data: string) => this.emit(data));
+    this.child.on("error", (error) => {
+      this.emit(`\r\n\x1b[31mfailed to start SSH tmux Codex adapter: ${safeSshStartupError(error)}\x1b[0m\r\n`);
+      this.notifyExit({ exitCode: 1 });
+    });
+    this.child.on("exit", (code, signal) => {
+      this.notifyExit({
+        exitCode: code ?? 1,
+        ...(signal === null ? {} : { signal })
+      });
+    });
+  }
+
+  write(data: string): void {
+    if (!this.child.stdin || this.child.stdin.destroyed) return;
+    this.child.stdin.write(data);
+  }
+
+  resize(_cols: number, _rows: number): void {
+    // No local PTY is available in fallback mode, so there is no safe resize
+    // channel. Never write tmux commands into the live Codex stdin stream.
+  }
+
+  kill(signal?: string): void {
+    if (signal === undefined) {
+      this.child.kill();
+      return;
+    }
+    this.child.kill(signal as NodeJS.Signals);
+  }
+
+  onData(callback: (data: string) => void): void {
+    this.dataCallbacks.add(callback);
+    for (const data of this.pendingOutput) callback(data);
+    this.pendingOutput = [];
+  }
+
+  onExit(callback: (event: { exitCode: number; signal?: number | string }) => void): void {
+    if (this.pendingExit) {
+      callback(this.pendingExit);
+      return;
+    }
+    this.exitCallbacks.add(callback);
+  }
+
+  private emit(data: string): void {
+    if (this.dataCallbacks.size === 0) {
+      this.pendingOutput.push(data);
+      return;
+    }
+    for (const callback of this.dataCallbacks) callback(data);
+  }
+
+  private notifyExit(event: { exitCode: number; signal?: number | string }): void {
+    if (this.exited) return;
+    this.exited = true;
+    if (this.exitCallbacks.size === 0) {
+      this.pendingExit = event;
+      return;
+    }
+    for (const callback of this.exitCallbacks) callback(event);
+  }
+}
+
 export function buildSshTmuxCodexArgs(options: SshTmuxArgsOptions): string[] {
-  assertSafeSshAlias(options.host.sshAlias);
   const remoteCommand = options.mode === "attach-existing"
     ? buildRemoteTmuxAttachCommand(options.tmuxName)
-    : buildRemoteTmuxCodexCommand(options.cwd, options.tmuxName, options.host.codexCommand);
+    : buildRemoteTmuxCodexCommand(options.cwd, options.tmuxName, options.host.codexCommand, options.resume ?? options.resumeArg);
   const args = buildSshBaseArgs({ allocateTty: true, sshBatchMode: options.sshBatchMode });
-  args.push(options.host.sshAlias, remoteCommand);
+  args.push(...buildSshTargetArgs(options.host), remoteCommand);
   return args;
 }
 
 export function buildSshTmuxKillSessionArgs(options: Pick<SshTmuxArgsOptions, "host" | "tmuxName" | "sshBatchMode">): string[] {
-  assertSafeSshAlias(options.host.sshAlias);
   const args = buildSshBaseArgs({ allocateTty: false, sshBatchMode: options.sshBatchMode });
-  args.push(options.host.sshAlias, buildRemoteTmuxKillCommand(options.tmuxName));
+  args.push(...buildSshTargetArgs(options.host), buildRemoteTmuxKillCommand(options.tmuxName));
   return args;
 }
 
-export function buildSshTmuxResizeSessionArgs(options: Pick<SshTmuxArgsOptions, "host" | "tmuxName" | "sshBatchMode"> & { cols: number; rows: number }): string[] {
-  assertSafeSshAlias(options.host.sshAlias);
+export function buildSshTmuxSendKeysArgs(options: Pick<SshTmuxArgsOptions, "host" | "tmuxName" | "sshBatchMode"> & { command: SaveCloseCommand }): string[] {
   const args = buildSshBaseArgs({ allocateTty: false, sshBatchMode: options.sshBatchMode });
-  args.push(options.host.sshAlias, buildRemoteTmuxResizeCommand(options.tmuxName, options.cols, options.rows));
+  args.push(...buildSshTargetArgs(options.host), buildRemoteTmuxSendKeysCommand(options.tmuxName, options.command));
+  return args;
+}
+
+export function buildSshTmuxHasSessionArgs(options: Pick<SshTmuxArgsOptions, "host" | "tmuxName" | "sshBatchMode">): string[] {
+  const args = buildSshBaseArgs({ allocateTty: false, sshBatchMode: options.sshBatchMode });
+  args.push(...buildSshTargetArgs(options.host), buildRemoteTmuxHasSessionCommand(options.tmuxName));
   return args;
 }
 
@@ -232,6 +415,70 @@ export function buildSshBaseArgs(options: { allocateTty: boolean; sshBatchMode: 
   return args;
 }
 
+export function buildSshTargetArgs(host: HostConfig): string[] {
+  if (host.ssh) {
+    assertSafeHostAddress(host.ssh.host);
+    assertSafeUnixUser(host.ssh.user);
+    if (!host.ssh.resolvedIdentityKeyPath) throw new Error(`Structured SSH host ${host.id} is missing resolved identity key path`);
+    const args = [
+      "-i",
+      host.ssh.resolvedIdentityKeyPath,
+      "-o",
+      "IdentitiesOnly=yes",
+      "-p",
+      String(host.ssh.port)
+    ];
+    args.push(`${host.ssh.user}@${host.ssh.host}`);
+    return args;
+  }
+
+  if (!host.sshAlias) throw new Error(`Host ${host.id} is missing sshAlias`);
+  assertSafeSshAlias(host.sshAlias);
+  return [host.sshAlias];
+}
+
+export function sshDisplayTarget(host: HostConfig): string {
+  if (host.ssh) return `${host.ssh.user}@${host.ssh.host} -p ${host.ssh.port}`;
+  return host.sshAlias ?? host.id;
+}
+
+export function resolveSshExecutable(): string {
+  return fs.existsSync("/usr/bin/ssh") ? "/usr/bin/ssh" : "ssh";
+}
+
+function sshProcessEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    TERM: "xterm-256color"
+  };
+}
+
+function shouldFallbackToPipedSsh(error: unknown): boolean {
+  const candidate = error as Partial<NodeJS.ErrnoException>;
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    candidate.code === "ERR_MODULE_NOT_FOUND" ||
+    /Cannot find (?:module|package) ['"]node-pty['"]/i.test(message) ||
+    /posix_spawnp/i.test(message) ||
+    /pty\.fork/i.test(message)
+  );
+}
+
+function safeSshStartupError(error: unknown): string {
+  const candidate = error as Partial<NodeJS.ErrnoException>;
+  const message = error instanceof Error ? error.message : String(error);
+  if (candidate.code === "ENOENT") {
+    return "local ssh executable was not found; install OpenSSH or ensure ssh is on PATH";
+  }
+  if (candidate.code === "EACCES") {
+    return "local ssh executable could not be launched due to permissions";
+  }
+  if (/posix_spawnp/i.test(message)) {
+    return "node-pty could not create a local pseudo-terminal for ssh";
+  }
+  return message;
+}
+
 export function buildRemoteTmuxAttachCommand(tmuxName: string): string {
   // Restored sessions should reattach to the exact known tmux target. If it is
   // missing on the remote host, tmux should fail visibly instead of launching a
@@ -245,27 +492,60 @@ export function buildRemoteTmuxKillCommand(tmuxName: string): string {
   return `exec tmux kill-session -t ${shellQuote(safeTmuxName)}`;
 }
 
-export function buildRemoteTmuxResizeCommand(tmuxName: string, cols: number, rows: number): string {
-  assertRemoteTerminalSize(cols, rows);
+export function buildRemoteTmuxSendKeysCommand(tmuxName: string, command: SaveCloseCommand): string {
+  if (command !== "/quit" && command !== "/exit") throw new Error("Unsupported Codex exit command");
   const safeTmuxName = sanitizeTmuxName(tmuxName);
-  return `exec tmux resize-window -t ${shellQuote(safeTmuxName)} -x ${cols} -y ${rows}`;
+  return `exec tmux send-keys -t ${shellQuote(safeTmuxName)} C-u ${shellQuote(command)} Enter`;
 }
 
-export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codexCommand: string): string {
+export function buildRemoteTmuxHasSessionCommand(tmuxName: string): string {
+  const safeTmuxName = sanitizeTmuxName(tmuxName);
+  return `exec tmux has-session -t ${shellQuote(safeTmuxName)}`;
+}
+
+export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codexCommand: string, resume?: CodexResumeLaunchInput): string {
   // Remote command is interpreted by the remote user's login shell. Keep all variable
   // parts quoted and never accept this command shape directly from the browser.
   const normalizedCwd = normalizeRemotePath(cwd);
   const safeTmuxName = sanitizeTmuxName(tmuxName);
-  const codexArgv = parseCodexCommand(codexCommand).map((part) => shellQuote(part)).join(" ");
-  const inner = `cd ${shellQuote(normalizedCwd)} && exec ${codexArgv}`;
+  const codexArgv = parseCodexCommand(codexCommand);
+  const resumeLaunch = normalizeResumeLaunch(resume);
+  if (resumeLaunch?.strategy === "session-id") {
+    const parsed = parseSafeResumeArg(resumeLaunch.resumeArg);
+    if (!parsed) throw new Error("Unsafe Codex resume arg");
+    codexArgv.push("resume", parsed.resumeArg);
+  } else if (resumeLaunch?.strategy === "last-in-cwd") {
+    codexArgv.push("resume", "--last");
+  }
+  const quotedCodexArgv = codexArgv.map((part) => shellQuote(part)).join(" ");
+  const inner = `cd ${shellQuote(normalizedCwd)} && exec ${quotedCodexArgv}`;
   return `tmux new-session -A -s ${shellQuote(safeTmuxName)} ${shellQuote(inner)}`;
 }
 
-function assertRemoteTerminalSize(cols: number, rows: number): void {
-  if (!Number.isInteger(cols) || cols < 20 || cols > 500) {
-    throw new Error("terminal cols must be an integer between 20 and 500");
-  }
-  if (!Number.isInteger(rows) || rows < 5 || rows > 200) {
-    throw new Error("terminal rows must be an integer between 5 and 200");
-  }
+function normalizeResumeLaunch(resume: CodexResumeLaunchInput): CodexResumeLaunch | undefined {
+  if (resume === undefined) return undefined;
+  if (typeof resume === "string") return { strategy: "session-id", resumeArg: resume };
+  if (resume.strategy === "session-id") return { strategy: "session-id", resumeArg: resume.resumeArg };
+  if (resume.strategy === "last-in-cwd") return { strategy: "last-in-cwd" };
+  return undefined;
+}
+
+function isPipedSshFallbackEnabled(): boolean {
+  const value = process.env.CODEX_MUX_ALLOW_PIPED_SSH_FALLBACK?.trim().toLowerCase();
+  return value === "true" || value === "1";
+}
+
+function isSupportedTerminalSize(cols: number, rows: number): boolean {
+  return (
+    Number.isInteger(cols) &&
+    Number.isInteger(rows) &&
+    cols >= 20 &&
+    cols <= 500 &&
+    rows >= 5 &&
+    rows <= 200
+  );
+}
+
+function sameTerminalSize(left: { cols: number; rows: number }, right: { cols: number; rows: number }): boolean {
+  return left.cols === right.cols && left.rows === right.rows;
 }

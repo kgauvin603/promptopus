@@ -6,8 +6,10 @@ import path from "node:path";
 const root = findRepoRoot(process.cwd());
 const checks = [];
 const hostsFile = resolveHostsFile();
+const keysFile = resolveKeysFile();
 const hostInspection = inspectHostsFile(hostsFile);
 const requiresSshTooling = hostInspection.requiresSshTooling;
+const allowPipedSshFallback = isEnvFlagEnabled("CODEX_MUX_ALLOW_PIPED_SSH_FALLBACK");
 
 function check(name, fn, required = true) {
   try {
@@ -26,6 +28,56 @@ function command(name, args = ["--version"]) {
   return execFileSync(name, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim().split("\n")[0];
 }
 
+function firstDiagnosticLine(error) {
+  const candidate = error ?? {};
+  const output = [candidate.stderr, candidate.stdout, candidate.message]
+    .filter((value) => typeof value === "string" && value.trim().length > 0)
+    .join("\n");
+  return output.split("\n").find((line) => line.trim().length > 0)?.trim() || String(error);
+}
+
+function probeNodePty() {
+  const script = `
+    const pty = require("node-pty");
+    const term = pty.spawn("/bin/echo", ["codex-mux-pty-ok"], {
+      name: "xterm-256color",
+      cols: 80,
+      rows: 24,
+      cwd: process.cwd(),
+      env: { ...process.env, TERM: "xterm-256color" }
+    });
+    let output = "";
+    const timeout = setTimeout(() => {
+      console.error("node-pty probe timed out");
+      term.kill();
+      process.exit(1);
+    }, 2000);
+    term.onData((data) => { output += data; });
+    term.onExit((event) => {
+      clearTimeout(timeout);
+      if (event.exitCode !== 0 || !output.includes("codex-mux-pty-ok")) {
+        console.error("node-pty probe exited without expected output");
+        process.exit(1);
+      }
+      console.log("local PTY spawn works");
+    });
+  `;
+
+  try {
+    return execFileSync(process.execPath, ["-e", script], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 3000
+    }).trim().split("\n")[0];
+  } catch (error) {
+    throw new Error(
+      `${firstDiagnosticLine(error)}; production SSH sessions require node-pty for interactive resize support. ` +
+      "Run npm rebuild node-pty, or set CODEX_MUX_ALLOW_PIPED_SSH_FALLBACK=true for degraded SSH without resize support."
+    );
+  }
+}
+
 function resolveHostsFile() {
   const envPath = path.join(root, ".env.local");
   if (!fs.existsSync(envPath)) return path.join(root, "config", "hosts.local.json");
@@ -33,6 +85,30 @@ function resolveHostsFile() {
   const match = fs.readFileSync(envPath, "utf8").match(/^CODEX_MUX_HOSTS_FILE=(.+)$/m);
   const configured = match?.[1]?.trim();
   return path.resolve(root, configured || "./config/hosts.local.json");
+}
+
+function resolveKeysFile() {
+  const envPath = path.join(root, ".env.local");
+  if (!fs.existsSync(envPath)) return path.join(root, "config", "ssh-keys.local.json");
+
+  const match = fs.readFileSync(envPath, "utf8").match(/^CODEX_MUX_SSH_KEYS_FILE=(.+)$/m);
+  const configured = match?.[1]?.trim();
+  return path.resolve(root, configured || "./config/ssh-keys.local.json");
+}
+
+function envValue(name) {
+  if (process.env[name] !== undefined) return process.env[name];
+  const envPath = path.join(root, ".env.local");
+  if (!fs.existsSync(envPath)) return undefined;
+
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = fs.readFileSync(envPath, "utf8").match(new RegExp(`^${escaped}=(.+)$`, "m"));
+  return match?.[1]?.trim();
+}
+
+function isEnvFlagEnabled(name) {
+  const value = envValue(name)?.trim().toLowerCase();
+  return value === "true" || value === "1";
 }
 
 function findRepoRoot(start) {
@@ -74,8 +150,9 @@ function inspectHostsFile(file) {
 check("Node.js", () => command("node"));
 check("npm", () => command("npm"));
 check("ssh", () => command("ssh", ["-V"]), requiresSshTooling);
-check("tmux", () => command("tmux", ["-V"]), requiresSshTooling);
-check("codex", () => command("codex", ["--version"]), requiresSshTooling);
+check("tmux", () => command("tmux", ["-V"]), false);
+check("codex", () => command("codex", ["--version"]), false);
+check("node-pty", () => probeNodePty(), requiresSshTooling && !allowPipedSshFallback);
 check(".env.local", () => {
   if (!fs.existsSync(path.join(root, ".env.local"))) throw new Error("missing; run npm run init:local");
   return "found";
@@ -84,6 +161,23 @@ check("hosts file", () => {
   if (!fs.existsSync(hostsFile)) throw new Error("missing; run npm run init:local");
   if (hostInspection.error) throw new Error(hostInspection.error);
   return path.relative(root, hostsFile) || hostsFile;
+});
+check("ssh key registry", () => {
+  if (!fs.existsSync(keysFile)) throw new Error("missing; run npm run init:local");
+  const stats = fs.lstatSync(keysFile);
+  if (stats.isSymbolicLink() || !stats.isFile()) throw new Error("must be a regular file, not a symlink");
+  const parsed = JSON.parse(fs.readFileSync(keysFile, "utf8"));
+  if (!Array.isArray(parsed.keys)) throw new Error("keys must be an array");
+  return path.relative(root, keysFile) || keysFile;
+});
+check("ssh key vault", () => {
+  const dir = path.join(root, ".local", "ssh-keys");
+  if (!fs.existsSync(dir)) throw new Error("missing; run npm run init:local");
+  const stats = fs.lstatSync(dir);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) throw new Error("must be a directory, not a symlink");
+  const mode = stats.mode & 0o777;
+  if (mode !== 0o700) throw new Error(`expected mode 0700, found 0${mode.toString(8)}`);
+  return path.relative(root, dir);
 });
 
 let hasFailure = false;
