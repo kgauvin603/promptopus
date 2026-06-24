@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OwnerTokenAuth, redactedRequestPath } from "../src/auth/ownerToken.js";
-import { assertAllowedBindHost } from "../src/config/env.js";
+import { assertAllowedBindHost, loadEnv } from "../src/config/env.js";
 import { AuditLog } from "../src/db/auditLog.js";
 import { SessionStore } from "../src/db/sessionStore.js";
 import { authorizeUpgrade, isAllowedBrowserOrigin, parseClientMessage, type TerminalSocketOptions } from "../src/ws/terminalSocket.js";
@@ -61,6 +61,25 @@ test("non-loopback backend bind requires an explicit operator override", () => {
   assert.doesNotThrow(() => assertAllowedBindHost("::1", false));
   assert.throws(() => assertAllowedBindHost("0.0.0.0", false), /Refusing to bind/);
   assert.doesNotThrow(() => assertAllowedBindHost("0.0.0.0", true));
+});
+
+test("max live session env defaults to six, supports overrides, and rejects invalid values", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-env-test-"));
+
+  try {
+    assert.equal(withCleanEnv(repoRoot, {}, () => loadEnv().CODEX_MUX_MAX_LIVE_SESSIONS), 6);
+    assert.equal(withCleanEnv(repoRoot, { CODEX_MUX_MAX_LIVE_SESSIONS: "3" }, () => loadEnv().CODEX_MUX_MAX_LIVE_SESSIONS), 3);
+    assert.throws(
+      () => withCleanEnv(repoRoot, { CODEX_MUX_MAX_LIVE_SESSIONS: "13" }, () => loadEnv()),
+      /CODEX_MUX_MAX_LIVE_SESSIONS/
+    );
+    assert.throws(
+      () => withCleanEnv(repoRoot, { CODEX_MUX_MAX_LIVE_SESSIONS: "not-a-number" }, () => loadEnv()),
+      /CODEX_MUX_MAX_LIVE_SESSIONS/
+    );
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
 });
 
 test("terminal socket keeps create and attach size validation strict while ignoring invalid resize", () => {
@@ -162,6 +181,38 @@ test("audit log and sqlite state files are private to the local user", async () 
 
 function ownerTokenSubprotocol(token: string): string {
   return `codex-mux-token.${Buffer.from(token, "utf8").toString("base64url")}`;
+}
+
+function withCleanEnv<T>(repoRoot: string, overrides: NodeJS.ProcessEnv, callback: () => T): T {
+  const keys = [
+    "CODEX_MUX_REPO_ROOT",
+    "INIT_CWD",
+    "CODEX_MUX_OWNER_TOKEN",
+    "CODEX_MUX_HOST",
+    "CODEX_MUX_PORT",
+    "CODEX_MUX_PUBLIC_ORIGIN",
+    "CODEX_MUX_ALLOW_NON_LOOPBACK",
+    "CODEX_MUX_MAX_LIVE_SESSIONS"
+  ];
+  const saved = new Map(keys.map((key) => [key, process.env[key]]));
+
+  for (const key of keys) delete process.env[key];
+  process.env.CODEX_MUX_REPO_ROOT = repoRoot;
+  process.env.CODEX_MUX_OWNER_TOKEN = "test-owner-token-1234567890";
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  try {
+    return callback();
+  } finally {
+    for (const key of keys) {
+      const value = saved.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
 function fakeUpgrade(headers: IncomingMessage["headers"], url = "/ws/terminal"): IncomingMessage {

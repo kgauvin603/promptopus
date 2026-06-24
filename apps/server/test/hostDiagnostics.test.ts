@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { HostDiagnosticCheck } from "@codex-mux/shared/protocol";
+import { HostRegistry } from "../src/config/hostRegistry.js";
+import { resolveTmuxExecutable } from "../src/config/localCommands.js";
 import {
   classifySshDiagnosticError,
+  runHostDiagnostics,
   shouldSkipRemoteChecksAfterConnect
 } from "../src/diagnostics/hostDiagnostics.js";
 
@@ -10,7 +16,7 @@ const target = {
   host: "203.0.113.10",
   port: 22,
   user: "opc",
-  keyId: "ssh-key-2026-01-02"
+  keyId: "my-remote-key"
 };
 
 test("SSH network timeout is classified with OCI remediation and skips remote checks", () => {
@@ -84,13 +90,111 @@ test("SSH classifier maps remote dependency failures to specific categories", ()
 test("SSH classifier redacts managed private key paths", () => {
   const failure = classifySshDiagnosticError({
     code: 255,
-    stderr: "Load key /Users/you/Projects/codex-mux/.local/ssh-keys/ssh-key-2026-01-02.key: bad permissions"
+    stderr: "Load key /Users/you/Projects/codex-mux/.local/ssh-keys/my-remote-key.key: bad permissions"
   }, {
     checkName: "ssh-connect",
     target
   });
 
   assert.equal(failure.category, "key-permission");
-  assert.equal(failure.message.includes(".local/ssh-keys/ssh-key-2026-01-02.key"), false);
+  assert.equal(failure.message.includes(".local/ssh-keys/my-remote-key.key"), false);
   assert.equal(failure.message.includes("<managed-ssh-key>"), true);
+});
+
+test("local diagnostics detect missing cwd before launching a terminal", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-local-diag-missing-cwd-"));
+  try {
+    const missingCwd = path.join(repoRoot, "missing-project");
+    await writeFile(path.join(repoRoot, "hosts.local.json"), JSON.stringify({
+      hosts: [{
+        id: "local-project",
+        label: "Local Project",
+        adapter: "local-tmux-codex",
+        enabled: true,
+        defaultCwd: missingCwd,
+        allowedCwds: [missingCwd],
+        codexCommand: "codex"
+      }]
+    }));
+
+    const result = await runHostDiagnostics({
+      hostRegistry: HostRegistry.load("hosts.local.json", repoRoot),
+      hostId: "local-project",
+      cwd: missingCwd,
+      sshBatchMode: true,
+      localPathExtra: ""
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.some((check) => check.category === "local-cwd-missing"), true);
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("local diagnostics classify missing tmux as local-tmux-missing", async () => {
+  if (resolveTmuxExecutable("")) return;
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-local-diag-missing-tmux-"));
+  try {
+    const cwd = path.join(repoRoot, "project");
+    await mkdir(cwd);
+    await writeFile(path.join(repoRoot, "hosts.local.json"), JSON.stringify({
+      hosts: [{
+        id: "local-project",
+        label: "Local Project",
+        adapter: "local-tmux-codex",
+        enabled: true,
+        defaultCwd: cwd,
+        allowedCwds: [cwd],
+        codexCommand: "codex"
+      }]
+    }));
+
+    const result = await runHostDiagnostics({
+      hostRegistry: HostRegistry.load("hosts.local.json", repoRoot),
+      hostId: "local-project",
+      cwd,
+      sshBatchMode: true,
+      localPathExtra: ""
+    });
+
+    const tmux = result.checks.find((check) => check.name === "tmux");
+    assert.equal(tmux?.category, "local-tmux-missing");
+    assert.match(tmux?.message ?? "", /brew install tmux/);
+    assert.doesNotMatch(tmux?.message ?? "", /remote host/i);
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("local diagnostics detect missing codex through safe local path resolution", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-local-diag-missing-codex-"));
+  try {
+    const cwd = path.join(repoRoot, "project");
+    await writeFile(path.join(repoRoot, "hosts.local.json"), JSON.stringify({
+      hosts: [{
+        id: "local-project",
+        label: "Local Project",
+        adapter: "local-tmux-codex",
+        enabled: true,
+        defaultCwd: cwd,
+        allowedCwds: [cwd],
+        codexCommand: "/no/such/codex"
+      }]
+    }));
+    await mkdir(cwd);
+
+    const result = await runHostDiagnostics({
+      hostRegistry: HostRegistry.load("hosts.local.json", repoRoot),
+      hostId: "local-project",
+      cwd,
+      sshBatchMode: true,
+      localPathExtra: ""
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.checks.some((check) => check.category === "local-codex-missing"), true);
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
 });

@@ -144,7 +144,7 @@ Kill only the tmux sessions you recognize as safe to remove.
 ## Safely Add A Host
 
 1. Prefer an OpenSSH alias when you already manage keys in `~/.ssh/config`; otherwise import a private key into the managed key vault from the web UI or `npm run ssh-key:import`.
-2. Verify the equivalent command from Terminal first, for example `ssh -i ssh-key-2026-01-02.key opc@203.0.113.10`, and accept only the expected host key.
+2. Verify the equivalent command from Terminal first, for example `ssh -i my-remote-key.key opc@203.0.113.10`, and accept only the expected host key.
 3. Install and verify `tmux` and `codex` on the remote host.
 4. Authenticate Codex on the remote host as the same Unix user.
 5. Pick the smallest useful absolute `allowedCwds` parent directory.
@@ -163,6 +163,8 @@ Only allowlist project directories you trust. The local adapter validates absolu
 
 Local Codex sessions can inspect or modify files that the macOS user account can access if the user instructs Codex to do so. Keep codex-mux bound to `127.0.0.1`; exposing this app to a network would expose a privileged local control plane. `Delete` removes only local UI/session metadata and never deletes project files. `Kill` terminates only the managed local tmux/Codex session. Save & close stores resume metadata only, not full terminal transcripts.
 
+Local cwd allowlisting reduces accidental broad filesystem access, but it is not a sandbox. A local Codex session runs with the same macOS user permissions as codex-mux. Local session preflight checks the exact cwd, allowlist, `node-pty`, local `tmux`, and local Codex before creating a terminal card, and it uses a server-side safe PATH plus optional `CODEX_MUX_LOCAL_PATH_EXTRA` instead of accepting browser-provided commands.
+
 ## Backups
 
 Back up `.env.local`, `config/hosts.local.json`, `config/ssh-keys.local.json`, `.local/state/codex-mux.sqlite`, `.local/audit/audit.jsonl`, and any managed private keys under `.local/ssh-keys` only to storage with the same sensitivity as your SSH keys. Do not put these files in git or shared cloud folders unless the backup is explicitly encrypted and access-controlled.
@@ -178,9 +180,10 @@ npm run doctor
 npm test --workspaces --if-present
 git status --short
 git ls-files .env.local .local config/hosts.local.json config/ssh-keys.local.json
-grep -R "BEGIN OPENSSH PRIVATE KEY\|BEGIN RSA PRIVATE KEY" -n .
-grep -R "CODEX_MUX_OWNER_TOKEN=.*[A-Za-z0-9_-]\{24,\}" -n .
-grep -R "OPENAI_API_KEY" -n .
+git ls-files | grep -E '(^\.env\.local$|^\.local/|^config/.*\.local\.json$|\.key$|\.pem$)' || true
+git grep -n "private key header text" || true
+git grep -n "real owner token value" || true
+git grep -n "real API key value" || true
 ```
 
 Confirm the output shows no tracked `.env.local`, `.local` files, `config/*.local.json`, private keys, real owner tokens, OpenAI API keys, real public host IPs, private local paths, or real Codex resume session IDs. Use documentation IPs such as `203.0.113.10` and placeholders such as `/Users/you/Projects/MyProject` and `00000000-0000-0000-0000-000000000000` in committed examples.

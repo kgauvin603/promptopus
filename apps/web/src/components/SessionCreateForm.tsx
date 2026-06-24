@@ -50,9 +50,10 @@ export function SessionCreateForm({
           memory.cwd === cwd)
         .map((memory) => memory.sessionName))
     : new Set<string>();
+  const differentNameResumeNames = [...sameCwdResumeNames].filter((sessionName) => sessionName !== trimmedName);
   const showLastInCwdCaution = Boolean(
     matchingResume?.strategy === "last-in-cwd" &&
-    [...sameCwdResumeNames].some((sessionName) => sessionName !== trimmedName)
+    differentNameResumeNames.length > 0
   );
   const selectedIsLocal = selectedHost?.adapter === "local-tmux-codex";
 
@@ -159,7 +160,16 @@ export function SessionCreateForm({
                   {showLastInCwdCaution ? <span>Resume uses the latest Codex session in this remote CWD.</span> : null}
                 </>
               )
-            : <>No resume memory for <code>{trimmedName}</code></>
+            : (
+                <>
+                  No resume memory for <code>{trimmedName}</code>
+                  {differentNameResumeNames.length > 0 ? (
+                    <span>
+                      Resume memory exists for this target/CWD with session name: <code>{differentNameResumeNames.join(", ")}</code>. Use that exact name to resume, or start fresh.
+                    </span>
+                  ) : null}
+                </>
+              )
           : "Name the session to enable resume memory."}
         {!resumePrevious ? <span>Start fresh selected.</span> : null}
       </div>
@@ -178,6 +188,9 @@ export function SessionCreateForm({
       {preflightFailure ? (
         <PreflightFailurePanel
           failure={preflightFailure}
+          selectedHost={selectedHost}
+          cwd={cwd}
+          {...(matchingResume?.strategy === "session-id" && matchingResume.resumeArgPreview ? { resumePreview: matchingResume.resumeArgPreview } : {})}
           startAnywayDisabled={atLiveSessionLimit}
           onDismiss={onDismissPreflight}
           onStartAnyway={onStartAnyway}
@@ -189,18 +202,25 @@ export function SessionCreateForm({
 
 function PreflightFailurePanel({
   failure,
+  selectedHost,
+  cwd,
+  resumePreview,
   startAnywayDisabled,
   onDismiss,
   onStartAnyway
 }: {
   failure: PreflightFailure;
+  selectedHost: HostSummary | undefined;
+  cwd: string;
+  resumePreview?: string;
   startAnywayDisabled: boolean;
   onDismiss(): void;
   onStartAnyway(): void;
 }) {
   const failedChecks = failure.result.checks.filter((check) => check.status === "fail");
   const primaryMessage = preflightPrimaryMessage(failedChecks[0], failure.message);
-  const commands = preflightCommands(failedChecks);
+  const commands = preflightCommands(failedChecks, selectedHost, cwd, resumePreview);
+  const hasLocalBlockingPrerequisite = failedChecks.some((check) => check.category === "local-tmux-missing" || check.category === "local-pty-unavailable");
 
   return (
     <section className="preflight-panel" aria-live="polite" aria-label="Session preflight failed">
@@ -242,8 +262,12 @@ function PreflightFailurePanel({
       ) : null}
 
       <div className="preflight-actions">
-        <span>Owner override: starting anyway may open a terminal that exits immediately with the same remote error.</span>
-        <button type="button" className="danger" onClick={onStartAnyway} disabled={startAnywayDisabled}>Start anyway</button>
+        <span>
+          {hasLocalBlockingPrerequisite
+            ? "Local project sessions cannot start until the missing Mac prerequisite is fixed."
+            : "Owner override: starting anyway may open a terminal that exits immediately with the same error."}
+        </span>
+        <button type="button" className="danger" onClick={onStartAnyway} disabled={startAnywayDisabled || hasLocalBlockingPrerequisite}>Start anyway</button>
       </div>
     </section>
   );
@@ -269,6 +293,18 @@ function CopyCommand({ label, command }: { label: string; command: string }) {
 }
 
 function preflightPrimaryMessage(check: HostDiagnosticCheck | undefined, fallback: string): string {
+  if (check?.category === "local-tmux-missing") {
+    return "Local tmux is not installed or not on PATH. Run brew install tmux, then restart codex-mux.";
+  }
+  if (check?.category === "local-codex-missing") {
+    return "Codex CLI is not installed or not on PATH for codex-mux on this Mac.";
+  }
+  if (check?.category === "local-cwd-missing" || check?.category === "local-cwd-not-directory" || check?.category === "local-cwd-not-allowlisted") {
+    return "The selected local project CWD is missing, not a directory, or not allowlisted.";
+  }
+  if (check?.category === "local-pty-unavailable") {
+    return "node-pty is not available, so local interactive sessions cannot start.";
+  }
   if (check?.category === "remote-tmux-missing") {
     return "SSH connected, but tmux is not installed or not on PATH on the remote host.";
   }
@@ -281,9 +317,24 @@ function preflightPrimaryMessage(check: HostDiagnosticCheck | undefined, fallbac
   return fallback;
 }
 
-function preflightCommands(checks: HostDiagnosticCheck[]): Array<{ label: string; command: string }> {
+function preflightCommands(checks: HostDiagnosticCheck[], selectedHost: HostSummary | undefined, cwd: string, resumePreview: string | undefined): Array<{ label: string; command: string }> {
   const categories = new Set(checks.map((check) => check.category));
   const commands: Array<{ label: string; command: string }> = [];
+  const isLocal = selectedHost?.adapter === "local-tmux-codex";
+  if (isLocal) {
+    commands.push(
+      { label: "Install local tmux", command: "brew install tmux" },
+      { label: "Open local project", command: `cd ${quoteForShell(cwd)}` },
+      { label: "Check local tmux", command: "command -v tmux && tmux -V" },
+      { label: "Check local Codex", command: "command -v codex && codex --version" },
+      { label: "Show shell PATH", command: 'echo "$PATH"\nwhich codex\nwhich tmux' },
+      { label: "Run doctor", command: "npm run doctor" },
+      { label: "Start Codex manually", command: `cd ${quoteForShell(cwd)}\ncodex` }
+    );
+    if (resumePreview) {
+      commands.push({ label: "Resume manually", command: `cd ${quoteForShell(cwd)}\ncodex resume <session-id>` });
+    }
+  }
   if (categories.has("remote-tmux-missing")) {
     commands.push(
       { label: "Install tmux with dnf", command: "sudo dnf install -y tmux" },
@@ -298,4 +349,8 @@ function preflightCommands(checks: HostDiagnosticCheck[]): Array<{ label: string
     );
   }
   return commands;
+}
+
+function quoteForShell(value: string): string {
+  return `"${value.replace(/(["\\$`])/g, "\\$1")}"`;
 }

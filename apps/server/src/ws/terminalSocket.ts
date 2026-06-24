@@ -133,6 +133,11 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
             send({ type: "resumeMemoryList", requestId: message.requestId, memory: options.sessionManager.listResumeMemory() });
             break;
           }
+          case "clearNotCapturedResumeMemory": {
+            options.sessionManager.clearNotCapturedResumeMemory("local-owner");
+            send({ type: "resumeMemoryList", requestId: message.requestId, memory: options.sessionManager.listResumeMemory() });
+            break;
+          }
           case "ping":
             send({ type: "pong", requestId: message.requestId, serverTime: new Date().toISOString() });
             break;
@@ -319,6 +324,12 @@ export function parseClientMessage(raw: RawData | string, limits: ClientMessageL
       if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
       return {
         type: "listResumeMemory",
+        requestId: parsed.requestId
+      };
+    case "clearNotCapturedResumeMemory":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      return {
+        type: "clearNotCapturedResumeMemory",
         requestId: parsed.requestId
       };
     case "ping":

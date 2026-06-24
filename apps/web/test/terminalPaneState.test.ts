@@ -17,6 +17,7 @@ import {
   validTerminalSizeOrNull
 } from "../src/components/terminalPaneState.js";
 import {
+  DEFAULT_MAX_LIVE_SESSIONS,
   isAtLiveSessionLimit,
   isLiveWorkbenchSession,
   isWorkbenchPanelStorageKey,
@@ -75,7 +76,7 @@ test("attach and terminate eligibility follow session status and socket state", 
   assert.equal(canTerminateSession("exited"), false);
 });
 
-test("workbench live session counting enforces the four-session UI cap", () => {
+test("workbench live session counting enforces the configured six-session UI cap", () => {
   const sessions = [
     { status: "connecting" as const },
     { status: "connected" as const },
@@ -89,9 +90,10 @@ test("workbench live session counting enforces the four-session UI cap", () => {
 
   assert.equal(liveWorkbenchSessionCount(sessions), 4);
   assert.equal(isLiveWorkbenchSession({ status: "stale" }), false);
-  assert.equal(isAtLiveSessionLimit(4, 4), true);
-  assert.equal(isAtLiveSessionLimit(3, 4), false);
-  assert.equal(maxLiveSessionsMessage(4), "Maximum 4 live terminal sessions. Save & close, delete, or kill a session before starting another.");
+  assert.equal(DEFAULT_MAX_LIVE_SESSIONS, 6);
+  assert.equal(isAtLiveSessionLimit(6, DEFAULT_MAX_LIVE_SESSIONS), true);
+  assert.equal(isAtLiveSessionLimit(5, DEFAULT_MAX_LIVE_SESSIONS), false);
+  assert.equal(maxLiveSessionsMessage(DEFAULT_MAX_LIVE_SESSIONS), "Maximum 6 live terminal sessions reached. Save & close, delete, or kill a session before starting another.");
 });
 
 test("workbench localStorage keys are limited to UI panel preferences", () => {
@@ -108,6 +110,20 @@ test("App source renders the terminal grid before setup panels", () => {
   assert.ok(appSource.indexOf("<SessionCreateForm") > -1);
   assert.ok(appSource.indexOf("<TerminalGrid") < appSource.indexOf("<SessionCreateForm"));
   assert.doesNotMatch(appSource, /Mock session|Mock Local|UI smoke test/);
+});
+
+test("start form gives exact resume-name guidance for same target cwd", () => {
+  const source = readFileSync(fileURLToPath(new URL("../src/components/SessionCreateForm.tsx", import.meta.url)), "utf8");
+  assert.match(source, /Resume memory exists for this target\/CWD with session name/);
+  assert.match(source, /Use that exact name to resume, or start fresh/);
+});
+
+test("resume memory panel can clear not-captured entries without deleting available memory", () => {
+  const source = readFileSync(fileURLToPath(new URL("../src/components/ResumeMemoryPanel.tsx", import.meta.url)), "utf8");
+  assert.match(source, /Clear all not-captured/);
+  assert.match(source, /Available resume memory will be preserved/);
+  assert.match(source, /availableMemory/);
+  assert.match(source, /notCapturedMemory/);
 });
 
 test("session info text includes copyable production identifiers", () => {

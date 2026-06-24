@@ -2,7 +2,7 @@ export const PROTOCOL_VERSION = 4 as const;
 
 export type AdapterKind = "mock" | "ssh-tmux-codex" | "local-tmux-codex" | "local-pty" | "codex-app-server";
 
-export type HostDiagnosticCheckName = "host-config" | "key" | "ssh-connect" | "tmux" | "codex" | "cwd";
+export type HostDiagnosticCheckName = "host-config" | "key" | "ssh-connect" | "tmux" | "codex" | "cwd" | "pty";
 
 export type HostDiagnosticStatus = "pass" | "fail" | "skipped";
 
@@ -16,6 +16,14 @@ export type HostDiagnosticCategory =
   | "remote-tmux-missing"
   | "remote-codex-missing"
   | "remote-cwd-missing"
+  | "local-cwd-missing"
+  | "local-cwd-not-directory"
+  | "local-cwd-not-allowlisted"
+  | "local-tmux-missing"
+  | "local-codex-missing"
+  | "local-pty-unavailable"
+  | "local-resume-id-invalid"
+  | "local-codex-resume-failed"
   | "unknown";
 
 export interface HostDiagnosticCheck {
@@ -228,6 +236,10 @@ export type ClientToServerMessage =
     }
   | {
       type: "listResumeMemory";
+      requestId: string;
+    }
+  | {
+      type: "clearNotCapturedResumeMemory";
       requestId: string;
     }
   | {

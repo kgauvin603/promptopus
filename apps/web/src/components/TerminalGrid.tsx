@@ -132,7 +132,7 @@ export function TerminalGrid(props: Props) {
     );
   }
 
-  const layoutCount = Math.min(liveSessions.length, 4);
+  const layoutCount = Math.min(liveSessions.length, 6);
 
   return (
     <>

@@ -1,6 +1,6 @@
 import type { SessionStatus, SessionSummary } from "@codex-mux/shared/protocol";
 
-export const DEFAULT_MAX_LIVE_SESSIONS = 4;
+export const DEFAULT_MAX_LIVE_SESSIONS = 6;
 
 // Live workbench sessions occupy one of the visible terminal slots. Stale rows
 // remain recoverable after restart, but they do not count as actively live until
@@ -28,7 +28,7 @@ export function isAtLiveSessionLimit(liveCount: number, maxLiveSessions: number)
 }
 
 export function maxLiveSessionsMessage(maxLiveSessions: number): string {
-  return `Maximum ${maxLiveSessions} live terminal sessions. Save & close, delete, or kill a session before starting another.`;
+  return `Maximum ${maxLiveSessions} live terminal sessions reached. Save & close, delete, or kill a session before starting another.`;
 }
 
 export function workbenchPanelStorageKey(panelId: WorkbenchPanelId): string {

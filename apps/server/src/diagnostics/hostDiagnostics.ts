@@ -8,6 +8,7 @@ import type {
   HostDiagnosticResult
 } from "@codex-mux/shared/protocol";
 import type { HostConfig, HostRegistry } from "../config/hostRegistry.js";
+import { resolveCodexCommand, resolveTmuxExecutable } from "../config/localCommands.js";
 import { buildSshBaseArgs, buildSshTargetArgs, resolveSshExecutable } from "../sessions/adapters/SshTmuxCodexAdapter.js";
 import { parseCodexCommand, shellQuote } from "../utils/safeNames.js";
 
@@ -32,6 +33,7 @@ export async function runHostDiagnostics(options: {
   hostId: string;
   cwd: string | undefined;
   sshBatchMode: boolean;
+  localPathExtra?: string;
 }): Promise<HostDiagnosticResult> {
   const host = options.hostRegistry.getEnabled(options.hostId);
   const requestedCwd = options.cwd ?? host.defaultCwd;
@@ -42,7 +44,7 @@ export async function runHostDiagnostics(options: {
     checks.push(passCheck("host-config", "Host ID and cwd are server-side allowlisted"));
   } catch (error) {
     cwd = safeRequestedCwd(requestedCwd);
-    const configCheck = failCheck("host-config", cwdFailure(error));
+    const configCheck = failCheck("host-config", cwdFailure(error, host.adapter));
     checks.push(configCheck);
     checks.push(skippedCheck("ssh-connect", configCheck.category, "Skipped SSH connection check because host configuration preflight failed.", configCheck.remediation));
     checks.push(...remoteSkippedChecks(configCheck));
@@ -68,8 +70,9 @@ export async function runHostDiagnostics(options: {
 
   if (host.adapter === "local-tmux-codex") {
     checks.push(skippedCheck("ssh-connect", "unknown", "Local Mac project target; SSH checks skipped.", "No SSH remediation is needed for local Mac project sessions."));
-    checks.push(await runLocalExecutableCheck("tmux", "tmux", "tmux found and executable on the local Mac"));
-    checks.push(await runLocalCodexCheck(host.codexCommand));
+    checks.push(await runLocalPtyCheck());
+    checks.push(runLocalTmuxCheck(options.localPathExtra));
+    checks.push(runLocalCodexCheck(host.codexCommand, options.localPathExtra));
     checks.push(runLocalCwdCheck(cwd));
     return {
       hostId: host.id,
@@ -100,44 +103,54 @@ export async function runHostDiagnostics(options: {
   };
 }
 
-async function runLocalExecutableCheck(name: Extract<HostDiagnosticCheckName, "tmux" | "codex">, executable: string, successMessage: string): Promise<HostDiagnosticCheck> {
+function runLocalTmuxCheck(localPathExtra = ""): HostDiagnosticCheck {
+  const tmux = resolveTmuxExecutable(localPathExtra);
+  if (tmux) return passCheck("tmux", `tmux found locally: ${tmux}`);
+  return failCheck("tmux", {
+    category: "local-tmux-missing",
+    message: "tmux is required on this Mac for local project sessions. Install it with: brew install tmux",
+    remediation: "Run brew install tmux, then restart codex-mux. Verify with command -v tmux and tmux -V. If tmux is installed in a custom directory, set CODEX_MUX_LOCAL_PATH_EXTRA."
+  });
+}
+
+async function runLocalPtyCheck(): Promise<HostDiagnosticCheck> {
   try {
-    if (executable.startsWith("/")) {
-      fs.accessSync(executable, fs.constants.X_OK);
-    } else {
-      await execFileAsync("/usr/bin/env", ["sh", "-lc", `command -v ${shellQuote(executable)} >/dev/null && test -x "$(command -v ${shellQuote(executable)})"`], {
-        timeout: SSH_CHECK_TIMEOUT_MS,
-        maxBuffer: 16 * 1024
-      });
-    }
-    return passCheck(name, successMessage);
+    await import("node-pty");
+    return passCheck("pty", "node-pty is available for local interactive sessions");
   } catch {
-    return failCheck(name, {
-      category: name === "tmux" ? "remote-tmux-missing" : "remote-codex-missing",
-      message: name === "tmux"
-        ? "tmux is not installed or not on PATH on this Mac."
-        : "Codex CLI is not installed or not on PATH on this Mac.",
-      remediation: name === "tmux"
-        ? "Install tmux locally, for example with Homebrew: brew install tmux."
-        : "Install and authenticate Codex CLI locally, then retry. codex-mux does not store OpenAI credentials."
+    return failCheck("pty", {
+      category: "local-pty-unavailable",
+      message: "node-pty is not available; local interactive sessions cannot start.",
+      remediation: "Run npm rebuild node-pty. On macOS, install command line tools first with xcode-select --install."
     });
   }
 }
 
-async function runLocalCodexCheck(codexCommand: string): Promise<HostDiagnosticCheck> {
+function runLocalCodexCheck(codexCommand: string, localPathExtra = ""): HostDiagnosticCheck {
+  const resolved = resolveCodexCommand(codexCommand, localPathExtra);
+  if (resolved) return passCheck("codex", `codex executable found locally: ${resolved.executable}`);
   const [executable] = parseCodexCommand(codexCommand);
-  if (!executable) throw new Error("codexCommand executable is required");
-  return runLocalExecutableCheck("codex", executable, "codex executable found locally");
+  return failCheck("codex", {
+    category: "local-codex-missing",
+    message: `${executable} is not installed or not on the safe local PATH used by codex-mux.`,
+    remediation: "Install and authenticate Codex CLI locally, then retry. If Codex is installed in a custom directory, set CODEX_MUX_LOCAL_PATH_EXTRA. codex-mux does not store OpenAI credentials."
+  });
 }
 
 function runLocalCwdCheck(cwd: string): HostDiagnosticCheck {
   try {
     const stats = fs.lstatSync(cwd);
-    if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error("cwd must be a non-symlink local directory");
+    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+      return failCheck("cwd", {
+        category: "local-cwd-not-directory",
+        message: "The selected local CWD exists but is not a usable directory.",
+        remediation: "Choose an allowlisted local project directory that exists on this Mac."
+      });
+    }
     return passCheck("cwd", "cwd exists locally");
   } catch (error) {
     return failCheck("cwd", {
-      category: "remote-cwd-missing",
+      category: "local-cwd-missing",
       message: safeDiagnosticMessageFromError(error),
       remediation: "Choose an allowlisted local project directory that exists on this Mac."
     });
@@ -367,8 +380,15 @@ function networkTimeoutFailure(target: DiagnosticTarget): ClassifiedDiagnosticFa
   };
 }
 
-function cwdFailure(error: unknown): ClassifiedDiagnosticFailure {
+function cwdFailure(error: unknown, adapter: HostConfig["adapter"]): ClassifiedDiagnosticFailure {
   const details = safeDiagnosticMessageFromError(error);
+  if (adapter === "local-tmux-codex") {
+    return {
+      category: "local-cwd-not-allowlisted",
+      message: "Local project CWD is invalid or outside the server-side allowlist.",
+      remediation: `Choose an allowlisted local macOS project path. ${details}`
+    };
+  }
   return {
     category: "remote-cwd-missing",
     message: "Remote cwd is invalid or outside the server-side allowlist.",

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { HostConfig } from "../src/config/hostRegistry.js";
+import { resolveCodexCommand, resolveLocalExecutable } from "../src/config/localCommands.js";
 import {
   buildRemoteTmuxAttachCommand,
   buildRemoteTmuxCodexCommand,
@@ -59,7 +62,7 @@ test("local cwd must stay inside an allowed local project prefix", () => {
 
 test("host, key id, and username validators reject shell-shaped input", () => {
   assert.doesNotThrow(() => assertSafeSlug("oci-key-2026-01-02", "SSH key id"));
-  assert.doesNotThrow(() => assertSafeSlug("ssh-key-2026-01-02", "SSH key id"));
+  assert.doesNotThrow(() => assertSafeSlug("my-remote-key", "SSH key id"));
   assert.doesNotThrow(() => assertSafeHostAddress("203.0.113.10"));
   assert.doesNotThrow(() => assertSafeHostAddress("codex-host.example.internal"));
   assert.doesNotThrow(() => assertSafeUnixUser("opc"));
@@ -159,7 +162,7 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
   });
   assert.deepEqual(fresh.slice(0, 4), ["new-session", "-A", "-s", "codex-mux-local-app"]);
   assert.match(fresh.at(-1) ?? "", /^cd /);
-  assert.match(fresh.at(-1) ?? "", /&& exec 'codex' '--profile' 'qa'$/);
+  assert.match(fresh.at(-1) ?? "", /&& exec '.+codex' '--profile' 'qa'$/);
   assert.equal(fresh.join(" ").includes("ssh"), false);
 
   const last = buildLocalTmuxCodexArgs({
@@ -169,7 +172,7 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
     mode: "create-or-attach",
     resume: { strategy: "last-in-cwd" }
   });
-  assert.match(last.at(-1) ?? "", /'codex' 'resume' '--last'$/);
+  assert.match(last.at(-1) ?? "", /'.+codex' 'resume' '--last'$/);
 
   const sessionId = buildLocalTmuxCodexArgs({
     cwd: "/Users/you/Projects/app",
@@ -178,7 +181,7 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
     mode: "create-or-attach",
     resume: { strategy: "session-id", resumeArg: "test-session-123" }
   });
-  assert.match(sessionId.at(-1) ?? "", /'codex' 'resume' 'test-session-123'$/);
+  assert.match(sessionId.at(-1) ?? "", /'.+codex' 'resume' 'test-session-123'$/);
   assert.throws(
     () => buildLocalTmuxCodexArgs({
       cwd: "/Users/you/Projects/app",
@@ -189,6 +192,24 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
     }),
     /Unsafe Codex resume arg/
   );
+});
+
+test("local command resolution finds codex and tmux through safe extra PATH", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "codex-mux-local-path-test-"));
+  try {
+    const codex = path.join(dir, "codex");
+    const tmux = path.join(dir, "tmux");
+    writeFileSync(codex, "#!/bin/sh\nexit 0\n");
+    writeFileSync(tmux, "#!/bin/sh\nexit 0\n");
+    chmodSync(codex, 0o700);
+    chmodSync(tmux, 0o700);
+
+    assert.equal(resolveLocalExecutable("tmux", dir), tmux);
+    assert.equal(resolveCodexCommand("codex --profile qa", dir)?.executable, codex);
+    assert.equal(resolveCodexCommand("codex --profile qa", dir)?.args.join(" "), "--profile qa");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("local save and close control path sends tmux send-keys with clear-line quit", () => {

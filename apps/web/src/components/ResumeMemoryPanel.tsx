@@ -7,12 +7,14 @@ interface Props {
   hosts: HostSummary[];
   resumeMemory: CodexResumeMemory[];
   onForgetResume(input: { hostId: string; cwd: string; sessionName: string }): void;
+  onClearNotCaptured(): void;
   onImported(): void;
 }
 
-export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, onImported }: Props) {
-  const hostLabels = new Map(hosts.map((host) => [host.id, host.label]));
+export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, onClearNotCaptured, onImported }: Props) {
+  const hostById = new Map(hosts.map((host) => [host.id, host]));
   const availableMemory = resumeMemory.filter((memory) => memory.status === "available");
+  const notCapturedMemory = resumeMemory.filter((memory) => memory.status === "not-captured");
   const enabledHosts = useMemo(() => hosts.filter((host) => host.enabled), [hosts]);
   const [hostId, setHostId] = useState("");
   const selectedHost = enabledHosts.find((host) => host.id === hostId) ?? enabledHosts[0];
@@ -24,6 +26,8 @@ export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, 
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const selectedIsLocal = selectedHost?.adapter === "local-tmux-codex";
+  const trimmedSessionName = sessionName.trim();
 
   useEffect(() => {
     if (!selectedHost) {
@@ -71,6 +75,12 @@ export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, 
     });
   };
 
+  const clearNotCaptured = () => {
+    if (notCapturedMemory.length === 0) return;
+    if (!window.confirm(`Clear ${notCapturedMemory.length} not-captured resume ${notCapturedMemory.length === 1 ? "entry" : "entries"}? Available resume memory will be preserved.`)) return;
+    onClearNotCaptured();
+  };
+
   return (
     <section className="management-panel" aria-labelledby="resume-memory-heading">
       <div className="panel-heading">
@@ -97,7 +107,7 @@ export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, 
           </select>
         </label>
         <label>
-          CWD
+          {selectedIsLocal ? "Local project CWD" : "Remote CWD"}
           <input value={cwd} onChange={(event) => setCwd(event.target.value)} disabled={busy || !selectedHost} required list="resume-import-allowed-cwds" />
           <datalist id="resume-import-allowed-cwds">
             {selectedHost?.allowedCwds.map((allowed) => <option key={allowed} value={allowed} />)}
@@ -107,6 +117,11 @@ export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, 
           Session name
           <input value={sessionName} onChange={(event) => setSessionName(event.target.value)} disabled={busy} required placeholder="myproject" />
         </label>
+        {selectedHost && cwd && trimmedSessionName ? (
+          <div className="form-note">
+            This resume ID will be used only for target <strong>{selectedHost.label}</strong>, CWD <code>{cwd}</code>, session name <code>{trimmedSessionName}</code>.
+          </div>
+        ) : null}
         <label>
           Codex session ID or command
           <input value={resumeInput} onChange={(event) => setResumeInput(event.target.value)} disabled={busy} required placeholder="00000000-0000-0000-0000-000000000000" />
@@ -127,28 +142,77 @@ export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, 
 
       <div className="resource-list">
         {availableMemory.length === 0 ? (
-          <div className="resource-empty">No saved resume memory.</div>
+          <div className="resource-empty">No available resume memory.</div>
         ) : availableMemory.map((memory) => (
           <div className="resource-row" key={memory.id}>
             <div>
               <strong>{memory.sessionName}</strong>
-              <span>{hostLabels.get(memory.hostId) ?? memory.hostId} · <code>{memory.cwd}</code></span>
+              <span>{hostById.get(memory.hostId)?.label ?? memory.hostId} · {hostById.get(memory.hostId)?.adapter ?? "unknown adapter"}</span>
+              <span>CWD: <code>{memory.cwd}</code></span>
               <span>
                 Strategy: {memory.strategy === "last-in-cwd" ? "codex resume --last" : "session id"}
                 {memory.resumeArgPreview ? <> · <code>{memory.resumeArgPreview}</code></> : null}
               </span>
               {memory.source ? <span>Source: {memory.source}</span> : null}
               {memory.note ? <span>Note: {memory.note}</span> : null}
+              <span>Created: {formatMemoryTimestamp(memory.createdAt)} · Updated: {formatMemoryTimestamp(memory.updatedAt)}</span>
+            </div>
+            <div className="row-actions">
+              <button type="button" onClick={() => copySafeSummary(memory, hostById.get(memory.hostId))}>Copy safe summary</button>
+              <button type="button" className="danger" onClick={() => forget(memory)}>
+                Forget resume
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="panel-subheading">
+        <div>
+          <h3>Not captured</h3>
+          <p>Failed save attempts and startup failures that did not produce usable resume memory.</p>
+        </div>
+        <button type="button" className="danger" onClick={clearNotCaptured} disabled={notCapturedMemory.length === 0}>
+          Clear all not-captured
+        </button>
+      </div>
+      <div className="resource-list">
+        {notCapturedMemory.length === 0 ? (
+          <div className="resource-empty">No not-captured resume entries.</div>
+        ) : notCapturedMemory.map((memory) => (
+          <div className="resource-row muted" key={memory.id}>
+            <div>
+              <strong>{memory.sessionName}</strong>
+              <span>{hostById.get(memory.hostId)?.label ?? memory.hostId} · {hostById.get(memory.hostId)?.adapter ?? "unknown adapter"}</span>
+              <span>CWD: <code>{memory.cwd}</code></span>
+              <span>Status: not captured</span>
+              {memory.reason ? <span>Reason: {memory.reason}</span> : null}
               <span>Updated: {formatMemoryTimestamp(memory.updatedAt)}</span>
             </div>
-            <button type="button" className="danger" onClick={() => forget(memory)}>
-              Forget resume
-            </button>
+            <div className="row-actions">
+              <button type="button" onClick={() => copySafeSummary(memory, hostById.get(memory.hostId))}>Copy safe summary</button>
+              <button type="button" className="danger" onClick={() => forget(memory)}>
+                Forget entry
+              </button>
+            </div>
           </div>
         ))}
       </div>
     </section>
   );
+}
+
+async function copySafeSummary(memory: CodexResumeMemory, host: HostSummary | undefined): Promise<void> {
+  const summary = [
+    `target: ${host?.label ?? memory.hostId}`,
+    `adapter: ${host?.adapter ?? "unknown"}`,
+    `cwd: ${memory.cwd}`,
+    `session: ${memory.sessionName}`,
+    `strategy: ${memory.strategy}`,
+    `source: ${memory.source ?? "unknown"}`,
+    memory.resumeArgPreview ? `resume preview: ${memory.resumeArgPreview}` : undefined
+  ].filter(Boolean).join("\n");
+  await navigator.clipboard.writeText(summary);
 }
 
 function formatMemoryTimestamp(value: string): string {

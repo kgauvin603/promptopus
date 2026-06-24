@@ -111,6 +111,8 @@ export class SessionStore {
     sessionName: string;
     updatedAt: string;
   }]>;
+  private readonly listNotCapturedResumeMemoryStatement: BetterSqlite3.Statement<[], ResumeMemoryRow>;
+  private readonly clearNotCapturedResumeMemoryStatement: BetterSqlite3.Statement<[string]>;
   private readonly insertAuditEventStatement: BetterSqlite3.Statement<[{
     timestamp: string;
     type: string;
@@ -389,6 +391,46 @@ export class SessionStore {
         updated_at = @updatedAt
       WHERE host_id = @hostId AND cwd = @cwd AND session_name = @sessionName
     `);
+    this.listNotCapturedResumeMemoryStatement = this.db.prepare(`
+      SELECT
+        id,
+        host_id,
+        cwd,
+        session_name,
+        strategy,
+        resume_arg,
+        resume_arg_preview,
+        display_resume_command,
+        captured_at,
+        saved_at,
+        source_session_id,
+        tmux_name,
+        codex_command,
+        source,
+        note,
+        imported_at,
+        status,
+        reason,
+        created_at,
+        updated_at
+      FROM codex_resume_memory
+      WHERE status = 'not-captured'
+      ORDER BY updated_at DESC
+    `);
+    this.clearNotCapturedResumeMemoryStatement = this.db.prepare(`
+      UPDATE codex_resume_memory
+      SET
+        strategy = 'unavailable',
+        resume_arg = NULL,
+        resume_arg_preview = NULL,
+        display_resume_command = NULL,
+        captured_at = NULL,
+        saved_at = NULL,
+        status = 'forgotten',
+        reason = 'cleared by owner',
+        updated_at = ?
+      WHERE status = 'not-captured'
+    `);
   }
 
   upsertSession(summary: SessionSummary): void {
@@ -505,6 +547,31 @@ export class SessionStore {
       reason: "forgotten by owner",
       updatedAt
     };
+  }
+
+  clearNotCapturedResumeMemory(): CodexResumeMemory[] {
+    const existing = this.listNotCapturedResumeMemoryStatement.all().map((row) => this.rowToResumeMemory(row));
+    if (existing.length === 0) return [];
+    const updatedAt = new Date().toISOString();
+    this.clearNotCapturedResumeMemoryStatement.run(updatedAt);
+    this.chmodDatabaseFiles();
+    return existing.map((memory) => {
+      const {
+        resumeArg: _resumeArg,
+        resumeArgPreview: _resumeArgPreview,
+        displayResumeCommand: _displayResumeCommand,
+        capturedAt: _capturedAt,
+        savedAt: _savedAt,
+        ...forgotten
+      } = memory;
+      return {
+        ...forgotten,
+        strategy: "unavailable",
+        status: "forgotten",
+        reason: "cleared by owner",
+        updatedAt
+      };
+    });
   }
 
   private rowToSession(row: SessionRow): PersistedSessionMetadata {

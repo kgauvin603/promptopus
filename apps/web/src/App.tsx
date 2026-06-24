@@ -130,6 +130,7 @@ export function App() {
               hosts={mux.hosts}
               resumeMemory={mux.resumeMemory}
               onForgetResume={mux.forgetResumeMemory}
+              onClearNotCaptured={mux.clearNotCapturedResumeMemory}
               onImported={refreshManagement}
             />
           </CollapsiblePanel>

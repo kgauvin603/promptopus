@@ -113,7 +113,7 @@ Logs are under `.local/logs/`.
 2. Verify SSH manually. For managed keys, verify the equivalent command first:
 
    ```bash
-   ssh -i ssh-key-2026-01-02.key opc@203.0.113.10
+   ssh -i my-remote-key.key opc@203.0.113.10
    ```
 
    For aliases:
@@ -139,8 +139,8 @@ Logs are under `.local/logs/`.
 5. Add the host from the web UI or CLI:
 
    ```bash
-   npm run ssh-key:import -- --label "OCI key 2026-01-02" --file ~/Downloads/ssh-key-2026-01-02.key
-   npm run host:add -- --label "OCI Codex Host" --host 203.0.113.10 --user opc --port 22 --key oci-key-2026-01-02 --cwd /home/opc --allowed-cwd /home/opc --allowed-cwd /home/opc/projects --allowed-cwd /home/opc/Projects --codex-command codex
+   npm run ssh-key:import -- --label "My remote key" --file ~/Downloads/my-remote-key.key
+   npm run host:add -- --label "My Remote Host" --host 203.0.113.10 --user opc --port 22 --key my-remote-key --cwd /home/opc --allowed-cwd /home/opc --allowed-cwd /home/opc/projects --allowed-cwd /home/opc/Projects --codex-command codex
    ```
 
    The cwd values are paths on the remote host, not paths on the Mac running codex-mux.

@@ -1,6 +1,7 @@
 import { spawn as spawnProcess } from "node:child_process";
 import type { ResumeStrategy } from "@codex-mux/shared/protocol";
 import type { HostConfig } from "../../config/hostRegistry.js";
+import { localCommandEnv, resolveCodexCommand, resolveTmuxExecutable } from "../../config/localCommands.js";
 import { normalizeLocalPath, parseCodexCommand, sanitizeTmuxName, shellQuote } from "../../utils/safeNames.js";
 import { parseSafeResumeArg } from "../codexResume.js";
 import type { TerminalExit, TerminalProcess } from "../TerminalProcess.js";
@@ -41,6 +42,7 @@ export interface LocalTmuxCodexOptions {
   rows: number;
   mode: SshTmuxStartMode;
   resume?: CodexResumeLaunch;
+  localPathExtra?: string;
 }
 
 export class LocalTmuxCodexProcess implements TerminalProcess {
@@ -112,23 +114,26 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
   private async start(): Promise<void> {
     try {
       const nodePty = (await import("node-pty")) as unknown as NodePtyModule;
+      const tmuxExecutable = resolveTmuxExecutable(this.options.localPathExtra);
+      if (!tmuxExecutable) throw new Error("tmux is required on this Mac for local project sessions. Install it with: brew install tmux");
       const launchOptions: Parameters<typeof buildLocalTmuxCodexArgs>[0] = {
         cwd: this.options.cwd,
         tmuxName: this.options.tmuxName,
         codexCommand: this.options.host.codexCommand,
-        mode: this.options.mode
+        mode: this.options.mode,
+        localPathExtra: this.options.localPathExtra ?? ""
       };
       if (this.options.resume) launchOptions.resume = this.options.resume;
       const args = buildLocalTmuxCodexArgs(launchOptions);
       const launchSize = this.consumePendingResize() ?? { cols: this.options.cols, rows: this.options.rows };
-      this.emit(`\x1b[90mlocal tmux: tmux ${args.join(" ")}\x1b[0m\r\n`);
+      this.emit(`\x1b[90mlocal tmux: ${tmuxExecutable} ${args.join(" ")}\x1b[0m\r\n`);
       if (this.closed) return;
-      this.terminalProcess = nodePty.spawn("tmux", args, {
+      this.terminalProcess = nodePty.spawn(tmuxExecutable, args, {
         name: "xterm-256color",
         cols: launchSize.cols,
         rows: launchSize.rows,
         cwd: normalizeLocalPath(this.options.cwd),
-        env: { ...process.env, TERM: "xterm-256color" }
+        env: localCommandEnv(this.options.localPathExtra)
       });
       this.terminalProcess.onData((data) => this.emit(data));
       this.terminalProcess.onExit((event) => {
@@ -163,9 +168,15 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
 
   private runLocalTmuxCommand(args: string[], options: { emitErrors?: boolean } = {}): Promise<boolean> {
     return new Promise((resolve) => {
-      const child = spawnProcess("tmux", args, {
+      const tmuxExecutable = resolveTmuxExecutable(this.options.localPathExtra);
+      if (!tmuxExecutable) {
+        if (options.emitErrors) this.emit("\r\n\x1b[31mlocal tmux control failed: tmux is required on this Mac for local project sessions. Install it with: brew install tmux\x1b[0m\r\n");
+        resolve(false);
+        return;
+      }
+      const child = spawnProcess(tmuxExecutable, args, {
         cwd: normalizeLocalPath(this.options.cwd),
-        env: { ...process.env, TERM: "xterm-256color" },
+        env: localCommandEnv(this.options.localPathExtra),
         stdio: ["ignore", options.emitErrors ? "pipe" : "ignore", options.emitErrors ? "pipe" : "ignore"]
       });
       if (options.emitErrors) {
@@ -198,10 +209,11 @@ export function buildLocalTmuxCodexArgs(options: {
   codexCommand: string;
   mode: SshTmuxStartMode;
   resume?: CodexResumeLaunch;
+  localPathExtra?: string;
 }): string[] {
   const safeTmuxName = sanitizeTmuxName(options.tmuxName);
   if (options.mode === "attach-existing") return ["attach-session", "-t", safeTmuxName];
-  return ["new-session", "-A", "-s", safeTmuxName, buildLocalCodexShellCommand(options.cwd, options.codexCommand, options.resume)];
+  return ["new-session", "-A", "-s", safeTmuxName, buildLocalCodexShellCommand(options.cwd, options.codexCommand, options.resume, options.localPathExtra)];
 }
 
 export function buildLocalTmuxSendKeysArgs(tmuxName: string, command: SaveCloseCommand): string[] {
@@ -217,9 +229,10 @@ export function buildLocalTmuxKillArgs(tmuxName: string): string[] {
   return ["kill-session", "-t", sanitizeTmuxName(tmuxName)];
 }
 
-export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, resume?: CodexResumeLaunch): string {
+export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, resume?: CodexResumeLaunch, localPathExtra = ""): string {
   const normalizedCwd = normalizeLocalPath(cwd);
-  const codexArgv = parseCodexCommand(codexCommand);
+  const resolvedCodex = resolveCodexCommand(codexCommand, localPathExtra);
+  const codexArgv = resolvedCodex ? [resolvedCodex.executable, ...resolvedCodex.args] : parseCodexCommand(codexCommand);
   if (resume?.strategy === "session-id") {
     const parsed = parseSafeResumeArg(resume.resumeArg);
     if (!parsed) throw new Error("Unsafe Codex resume arg");
@@ -232,7 +245,7 @@ export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, r
 
 function safeLocalStartupError(error: unknown): string {
   const candidate = error as Partial<NodeJS.ErrnoException>;
-  if (candidate.code === "ENOENT") return "local tmux executable was not found; install tmux on this Mac";
+  if (candidate.code === "ENOENT") return "tmux is required on this Mac for local project sessions. Install it with: brew install tmux";
   if (candidate.code === "EACCES") return "local tmux executable could not be launched due to permissions";
   const message = error instanceof Error ? error.message : String(error);
   if (/Cannot find (?:module|package) ['"]node-pty['"]/i.test(message)) {

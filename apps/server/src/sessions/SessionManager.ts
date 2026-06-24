@@ -5,6 +5,7 @@ import type { AuditLog } from "../db/auditLog.js";
 import type { SessionStore } from "../db/sessionStore.js";
 import type { HostRegistry } from "../config/hostRegistry.js";
 import type { HostConfig } from "../config/hostRegistry.js";
+import { resolveTmuxExecutable } from "../config/localCommands.js";
 import { runHostDiagnostics } from "../diagnostics/hostDiagnostics.js";
 import { sanitizeId, sanitizeTmuxName } from "../utils/safeNames.js";
 import type { TerminalProcess } from "./TerminalProcess.js";
@@ -76,6 +77,7 @@ export interface SessionManagerOptions {
   maxSessionsPerHost: number;
   idleTimeoutMs: number;
   saveCloseTimeoutMs?: number;
+  localPathExtra?: string;
   processFactory?: TerminalProcessFactory;
 }
 
@@ -128,7 +130,7 @@ export class SessionManager {
 
   constructor(private readonly options: SessionManagerOptions) {
     this.saveCloseTimeoutMs = options.saveCloseTimeoutMs ?? DEFAULT_SAVE_CLOSE_TIMEOUT_MS;
-    this.maxLiveSessions = options.maxLiveSessions ?? 4;
+    this.maxLiveSessions = options.maxLiveSessions ?? 6;
     this.restoreStaleSessions();
     if (options.idleTimeoutMs > 0) {
       this.idleTimer = setInterval(() => this.expireIdleSessions(), Math.min(options.idleTimeoutMs, 60_000));
@@ -150,13 +152,14 @@ export class SessionManager {
 
   async preflightCreate(input: PreflightSessionInput): Promise<HostDiagnosticResult | null> {
     const host = this.options.hostRegistry.getEnabled(input.hostId);
-    if (host.adapter !== "ssh-tmux-codex") return null;
+    if (host.adapter !== "ssh-tmux-codex" && host.adapter !== "local-tmux-codex") return null;
 
     const result = await runHostDiagnostics({
       hostRegistry: this.options.hostRegistry,
       hostId: input.hostId,
       cwd: input.cwd,
-      sshBatchMode: this.options.sshBatchMode
+      sshBatchMode: this.options.sshBatchMode,
+      localPathExtra: this.options.localPathExtra ?? ""
     });
 
     this.options.auditLog.write({
@@ -181,13 +184,16 @@ export class SessionManager {
   create(input: CreateSessionInput, sender: ClientSender): SessionSummary {
     assertRequiredTerminalSize(input.size);
     if (this.liveSessionCount() >= this.maxLiveSessions) {
-      throw new Error(`Maximum ${this.maxLiveSessions} live terminal sessions. Save & close, delete, or kill a session before starting another.`);
+      throw new Error(`Maximum ${this.maxLiveSessions} live terminal sessions reached. Save & close, delete, or kill a session before starting another.`);
     }
     if (this.activeSessionCount() >= this.options.maxSessions) {
       throw new Error(`Session limit reached: maximum ${this.options.maxSessions} active sessions`);
     }
 
     const host = this.options.hostRegistry.getEnabled(input.hostId);
+    if (host.adapter === "local-tmux-codex" && !this.options.processFactory && !resolveTmuxExecutable(this.options.localPathExtra ?? "")) {
+      throw new Error("Local tmux is not installed or not on PATH. Run brew install tmux, then restart codex-mux.");
+    }
     if (this.activeSessionCount(host.id) >= this.options.maxSessionsPerHost) {
       throw new Error(`Session limit reached for host ${host.id}: maximum ${this.options.maxSessionsPerHost} active sessions`);
     }
@@ -489,6 +495,19 @@ export class SessionManager {
     return this.clearSessionsByStatus(actor, ["error", "exited"], "session.clear_ended");
   }
 
+  clearNotCapturedResumeMemory(actor: string): CodexResumeMemory[] {
+    const memories = this.options.sessionStore?.clearNotCapturedResumeMemory() ?? [];
+    if (memories.length > 0) {
+      this.options.auditLog.write({
+        type: "session.resume.not_captured_cleared",
+        actor,
+        result: "success",
+        metadata: { count: memories.length, ids: memories.map((memory) => memory.id) }
+      });
+    }
+    return memories.map(safeResumeMemoryForClient);
+  }
+
   forgetResumeMemory(input: { hostId: string; cwd: string; sessionName: string; actor: string }): CodexResumeMemory | null {
     const host = this.options.hostRegistry.getEnabled(input.hostId);
     const cwd = this.options.hostRegistry.assertAllowedCwd(host, input.cwd);
@@ -640,8 +659,10 @@ export class SessionManager {
     for (const managed of this.sessions.values()) {
       if (hostId && managed.summary.hostId !== hostId) continue;
       // Live workbench sessions are sessions that can actively hold one of the
-      // four visible terminal slots. Stale rows remain recoverable after
-      // restart, but their remote live state is unknown until the owner attaches.
+      // configured visible terminal slots: connecting, connected, saving-resume,
+      // and detached/recoverable. Stale rows remain recoverable after restart,
+      // but their remote live state is unknown until the owner attaches. Exited,
+      // error, and deleted rows do not consume live slots.
       if (["connecting", "connected", "saving-resume", "detached"].includes(managed.summary.status)) count += 1;
     }
     return count;
@@ -860,7 +881,8 @@ export class SessionManager {
           cols: input.size.cols,
           rows: input.size.rows,
           mode: input.mode,
-          ...(resume === undefined ? {} : { resume })
+          ...(resume === undefined ? {} : { resume }),
+          localPathExtra: this.options.localPathExtra ?? ""
         });
       }
       return new SshTmuxCodexProcess({
@@ -909,6 +931,7 @@ export class SessionManager {
   private captureResumeOnExit(managed: ManagedSession, exitCode: number | null): CodexResumeMemory | null {
     if (!isCodexTmuxAdapter(managed.summary.adapter)) return null;
     if (!managed.explicitSessionName) return null;
+    if (managed.summary.adapter === "local-tmux-codex" && exitCode !== 0) return null;
     const parsed = parseCodexResumeOutput(managed.outputBuffer);
     const now = new Date().toISOString();
     const id = resumeMemoryId({

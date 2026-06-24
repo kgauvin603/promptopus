@@ -1,6 +1,42 @@
 # codex-mux
 
-`codex-mux` is a local-only, owner-operated web console for running multiple interactive Codex CLI sessions across SSH hosts. It is designed as privileged internal infrastructure for a single MacBook operator.
+`codex-mux` is a local-only browser workbench for running multiple interactive Codex CLI sessions across local Mac projects and remote SSH/tmux hosts. It is designed for a single trusted MacBook operator who wants a stable terminal-first control plane for parallel Codex work.
+
+**Start here:** [Mac install and first session](./docs/START_HERE.md)
+
+**Security warning:** codex-mux is local-only privileged developer infrastructure. Do not expose it publicly or bind it to a public network interface.
+
+## Features
+
+- Browser workbench for multiple Codex CLI terminal sessions.
+- Up to 6 live sessions by default, configurable with `CODEX_MUX_MAX_LIVE_SESSIONS`.
+- Local Mac project sessions with no SSH.
+- Remote SSH/tmux sessions for Linux hosts.
+- Managed local SSH key registry and saved hosts.
+- `Save & close`, `Delete`, `Kill`, and resume memory.
+- External Codex resume ID import.
+- Local start/stop/status scripts for one-owner MacBook use.
+
+## Quick commands
+
+```bash
+git clone https://github.com/kgauvin603/codex-mux.git
+cd codex-mux
+npm install
+npm run init:local
+npm run doctor
+npm run build
+npm run local:start
+```
+
+Open `http://127.0.0.1:4321`, unlock with the owner token from `.env.local`, then add a local project or SSH host.
+
+Detailed docs:
+
+- [Start here](./docs/START_HERE.md)
+- [macOS install guide](./docs/INSTALL_MAC.md)
+- [Security model](./SECURITY.md)
+- [Architecture](./ARCHITECTURE.md)
 
 The scaffold includes:
 
@@ -15,7 +51,7 @@ The scaffold includes:
 - SSH/tmux/Codex startup preflight that blocks real sessions when remote prerequisites are missing.
 - Development-only mock terminal adapter gated by `CODEX_MUX_ENABLE_MOCK_HOST=true`.
 - SQLite-backed session metadata under `.local/`.
-- Local Codex resume memory keyed by host, remote cwd, and explicit session name.
+- Local Codex resume memory keyed by target, exact cwd, and explicit session name.
 - JSONL audit log plus a SQLite audit index.
 - Codex prompt pack in `prompts/` to continue implementation safely.
 
@@ -83,17 +119,19 @@ The default UI is a single-page terminal workbench:
 - The Start session panel shows the current live count and disables launch at the configured cap.
 - Hosts, SSH keys, and resume memory are managed below the workbench.
 
-codex-mux supports up to four live terminal sessions by default. A live session is `connecting`, `connected`, `saving-resume`, or `detached`. `stale`, `exited`, `error`, and `deleted` cards do not consume one of the four live slots. The cap is controlled by:
+codex-mux supports up to six live terminal sessions by default. A live session is `connecting`, `connected`, `saving-resume`, or `detached`. `stale`, `exited`, `error`, and `deleted` cards do not consume one of the configured live slots. The cap is controlled by:
 
 ```dotenv
-CODEX_MUX_MAX_LIVE_SESSIONS=4
+CODEX_MUX_MAX_LIVE_SESSIONS=6
 ```
 
 When the cap is reached, the UI and backend block another start with:
 
 ```text
-Maximum 4 live terminal sessions. Save & close, delete, or kill a session before starting another.
+Maximum 6 live terminal sessions reached. Save & close, delete, or kill a session before starting another.
 ```
+
+The recommended one-owner MacBook default is 6. You can set `CODEX_MUX_MAX_LIVE_SESSIONS` from 1 through 12, but higher values increase local CPU, memory, SSH, tmux, and Codex usage.
 
 Terminal output scrolls inside each xterm.js pane only. Streaming output does not auto-scroll the browser page, move floating badges, or push setup panels above the workbench.
 
@@ -104,6 +142,14 @@ Pop-out terminal windows are not the primary experience and were deferred for th
 ## Run Codex Against Local Mac Projects
 
 Local Mac project sessions run Codex directly on the same MacBook that runs codex-mux. They do not use SSH, do not require an SSH key, and still run inside a managed local tmux session through `node-pty`.
+
+Local Mac project sessions require local `tmux` on the MacBook:
+
+```bash
+brew install tmux
+command -v tmux
+tmux -V
+```
 
 Add the local codex-mux project as a target:
 
@@ -152,6 +198,8 @@ npm run local-project:list
 
 Save & close works the same way as SSH sessions: codex-mux sends `/quit` through local `tmux send-keys`, waits for Codex/tmux to exit, then stores resume memory. Starting the same target + cwd + session name resumes by default with `codex resume --last` when no explicit session id was printed. `Kill` stops only the managed local tmux/Codex session. `Delete` removes only the UI card and local metadata row; it never deletes project files, saved hosts, SSH keys, or resume memory.
 
+Local session startup runs a preflight before creating a terminal card. It verifies the target config, exact cwd, cwd allowlist, `node-pty`, local `tmux`, and local Codex command. If `tmux` is missing, codex-mux blocks startup and shows the install command instead of creating a failed terminal card. If codex-mux was started by `local:start` or a LaunchAgent, it may not inherit your interactive shell `PATH`; the backend resolves local tools through `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `$HOME/.local/bin`, `$HOME/bin`, and optional `CODEX_MUX_LOCAL_PATH_EXTRA`.
+
 ## Add Local Projects
 
 Add MyProject:
@@ -176,7 +224,7 @@ Use this for Codex sessions you started manually before codex-mux existed. Impor
 target + cwd + session name
 ```
 
-After import, starting the same target, cwd, and session name with resume enabled launches `codex resume <uuid>`. Choosing `Start fresh` launches plain `codex` and leaves the imported resume memory untouched.
+After import, starting the same target, exact normalized cwd, and session name with resume enabled launches `codex resume <uuid>`. Imported IDs are not global; they do not apply across different local folders, remote hosts, cwd values, or session names. Choosing `Start fresh` launches plain `codex` and leaves the imported resume memory untouched.
 
 MyProject example:
 
@@ -192,6 +240,22 @@ npm run resume:import -- \
 The Resume memory panel also has an `Import external resume ID` form. Paste either the UUID or the exact command, for example `codex resume 00000000-0000-0000-0000-000000000000`. codex-mux extracts and validates the UUID; it never executes pasted command text.
 
 Local imported IDs must exist in the Codex account/state for the Mac user running codex-mux. SSH imported IDs must exist for the remote SSH user on that host. Treat imported session IDs as sensitive local metadata because they can point to prior Codex conversation context.
+
+For multiple local projects, import each existing Codex session ID against the correct target and CWD:
+
+```bash
+npm run resume:import -- \
+  --target myproject-local \
+  --cwd /Users/you/Projects/MyProject \
+  --name myproject \
+  --session-id 00000000-0000-0000-0000-000000000000
+
+npm run resume:import -- \
+  --target anotherproject-local \
+  --cwd /Users/you/Projects/AnotherProject \
+  --name anotherproject \
+  --session-id 00000000-0000-0000-0000-000000000000
+```
 
 ## Daily Startup After Reboot
 
@@ -356,12 +420,12 @@ The browser may select saved key IDs and host IDs. It never sends raw SSH comman
 For a manual command like:
 
 ```bash
-ssh -i ssh-key-2026-01-02.key opc@203.0.113.10
+ssh -i my-remote-key.key opc@203.0.113.10
 ```
 
 Use the web UI:
 
-1. Open `SSH Keys`, import `ssh-key-2026-01-02.key`, and label it `OCI key 2026-01-02`.
+1. Open `SSH Keys`, import `my-remote-key.key`, and label it `My remote key`.
 2. Open `Saved Hosts`, choose `Host/IP with saved key`, and enter:
    - label: `OCI Codex Host`
    - hostname or IP: `203.0.113.10`
@@ -377,12 +441,12 @@ Use the web UI:
 Equivalent CLI setup:
 
 ```bash
-npm run ssh-key:import -- --label "OCI key 2026-01-02" --file ~/Downloads/ssh-key-2026-01-02.key
-npm run host:add -- --label "OCI Codex Host" --host 203.0.113.10 --user opc --port 22 --key oci-key-2026-01-02 --cwd /home/opc --allowed-cwd /home/opc --allowed-cwd /home/opc/projects --allowed-cwd /home/opc/Projects --codex-command codex
+npm run ssh-key:import -- --label "My remote key" --file ~/Downloads/my-remote-key.key
+npm run host:add -- --label "My Remote Host" --host 203.0.113.10 --user opc --port 22 --key my-remote-key --cwd /home/opc --allowed-cwd /home/opc --allowed-cwd /home/opc/projects --allowed-cwd /home/opc/Projects --codex-command codex
 npm run host:list
 ```
 
-By default, `ssh-key:import` generates the key ID from the label, so `OCI key 2026-01-02` becomes `oci-key-2026-01-02`. Use `--id` only if you need a different safe slug.
+By default, `ssh-key:import` generates the key ID from the label, so `My remote key` becomes `my-remote-key`. Use `--id` only if you need a different safe slug.
 
 Managed private keys are copied to `.local/ssh-keys` with mode `0600`; the directory is mode `0700`. The key registry lives at `config/ssh-keys.local.json` and is ignored by git. Delete or rotate a managed key by disabling or deleting any enabled hosts that reference it, importing the replacement key, updating the saved host to the new key ID, testing the host, then deleting the old managed key from the UI. External key references in `config/ssh-keys.local.json` are treated as read-only and are not removed from disk by codex-mux.
 
@@ -580,10 +644,20 @@ Real `ssh-tmux-codex` session startup runs the same prerequisite preflight befor
 Automatic resume works only for explicitly named Codex sessions. The logical session key is:
 
 ```text
-hostId + normalized remote cwd + session name
+targetId + exact normalized cwd + session name
 ```
 
-Use stable names such as `Test-1` or `release-notes` when you want future launches to resume the same Codex conversation. Resume memory never crosses hosts or remote cwd values, and startup still revalidates the host config and cwd allowlist. The browser may choose `Resume previous Codex conversation if available` or `Start fresh`; it never sends raw resume commands.
+Use stable names such as `Test-1` or `release-notes` when you want future launches to resume the same Codex conversation. Resume memory never crosses different SSH hosts, local project targets, cwd values, or session names, and startup still revalidates the target config and cwd allowlist. The browser may choose `Resume previous Codex conversation if available` or `Start fresh`; it never sends raw resume commands.
+
+Session name matching is exact and case-sensitive. For example:
+
+```text
+Target: My App local
+CWD: /Users/you/Projects/MyApp
+Name: my-app
+```
+
+That will resume memory saved for `my-app`. A later start named `MyApp` is a different logical session and will not resume `my-app` unless you import or capture resume memory for that exact name. When resume memory exists for the selected target/CWD under another name, the Start session form shows that exact name so you can reuse it or intentionally start fresh.
 
 Codex CLI behavior matters here:
 
@@ -628,7 +702,7 @@ Optional server-side limits in `.env.local`:
 
 ```dotenv
 CODEX_MUX_MAX_SESSIONS=8
-CODEX_MUX_MAX_LIVE_SESSIONS=4
+CODEX_MUX_MAX_LIVE_SESSIONS=6
 CODEX_MUX_MAX_SESSIONS_PER_HOST=4
 CODEX_MUX_IDLE_TIMEOUT_MS=7200000
 CODEX_MUX_SAVE_CLOSE_TIMEOUT_MS=30000
@@ -755,6 +829,17 @@ npm run launch-agent:uninstall
 - `Remote cwd contains unsupported characters`: use absolute POSIX project paths without spaces, quotes, `~`, `$()`, backticks, pipes, redirects, semicolons, or control characters.
 - `unknown command: resize-window` in the terminal: older builds tried to resize remote tmux directly, which could leak tmux diagnostic text into the Codex terminal. Resize is now handled through the local `node-pty` PTY resize API so SSH propagates the terminal size naturally. If you previously saw `unknown command: resize-window`, update the app and start a fresh session or clear the terminal display.
 - Terminal output updates only inside terminal panes; codex-mux does not auto-scroll the page during output.
+- Local Mac project session fails before Codex opens: run `npm run doctor`, confirm the CWD exists and is allowlisted, and verify local tools from Terminal:
+
+  ```bash
+  cd "/Users/you/Projects/MyProject"
+  brew install tmux
+  command -v tmux && tmux -V
+  command -v codex && codex --version
+  codex
+  ```
+
+  `local:start` and LaunchAgent processes may not inherit your interactive shell PATH. codex-mux searches `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `$HOME/.local/bin`, and `$HOME/bin`; set `CODEX_MUX_LOCAL_PATH_EXTRA=/custom/bin:/another/bin` in `.env.local` if `tmux` or `codex` live elsewhere.
 - node-pty diagnostic warning: this is local Mac native-module health, separate from remote host prerequisites. Install Xcode command line tools, rebuild node-pty, then verify it loads:
 
   ```bash

@@ -13,7 +13,7 @@ Browser xterm.js pane
   -> SessionManager
   -> HostRegistry resolves saved host ID and optional SSH key ID
   -> SQLite session metadata in .local/state/codex-mux.sqlite
-  -> Optional Codex resume lookup by hostId + cwd + session name
+  -> Optional Codex resume lookup by targetId + exact normalized cwd + session name
   -> SshTmuxCodexAdapter or LocalTmuxCodexAdapter
   -> SSH path: local node-pty process running /usr/bin/ssh or ssh with argv
      (falls back to piped child_process SSH argv if explicitly allowed)
@@ -85,12 +85,12 @@ Session metadata is persisted in SQLite under `.local/state/`. The persisted ses
 
 Nullable exit and error fields are stored for local state transitions. Browser refreshes detach local renderers but leave the backend process running. Backend restarts lose the local PTY process, so non-exited SSH/tmux and local-tmux rows are restored as `stale`; Attach re-validates the server-side host/target and cwd allowlist, then launches either SSH to `tmux attach-session -t <tmux_name>` or local `tmux attach-session -t <tmux_name>`.
 
-Codex resume memory is stored separately in `codex_resume_memory`. A logical Codex session is keyed by `host_id`, normalized cwd, and an explicit user-provided session name. When a named SSH/tmux/Codex or local-tmux/Codex session starts with resume enabled, `SessionManager` looks up available resume memory for that exact key. The adapter never executes a stored display command string; it constructs argv from the server-side `codexCommand` and the stored strategy:
+Codex resume memory is stored separately in `codex_resume_memory`. A logical Codex session is keyed by `host_id`, exact normalized cwd, and an explicit user-provided session name. When a named SSH/tmux/Codex or local-tmux/Codex session starts with resume enabled, `SessionManager` looks up available resume memory for that exact key. The adapter never executes a stored display command string; it constructs argv from the server-side `codexCommand` and the stored strategy:
 
 - `session-id`: run `codex resume <safeResumeArg>`.
 - `last-in-cwd`: run `codex resume --last` from the same remote cwd.
 
-External resume import uses the same table and key. The UI or `npm run resume:import` sends a target id, allowlisted cwd, explicit session name, and either a UUID or an exact `codex resume <uuid>` paste. The backend validates the target/cwd/name binding, extracts only the UUID, stores `strategy: "session-id"` with `source: "external-import"`, and returns redacted metadata to the browser. On the next matching start, the adapter receives the validated stored resume arg and builds `codex resume <uuid>` server-side; raw pasted command text is never executed or persisted as executable input.
+External resume import uses the same table and key. The UI or `npm run resume:import` sends a target id, allowlisted cwd, explicit session name, and either a UUID or an exact `codex resume <uuid>` paste. The backend validates the exact target/cwd/name binding, extracts only the UUID, stores `strategy: "session-id"` with `source: "external-import"`, and returns redacted metadata to the browser. On the next matching start, the adapter receives the validated stored resume arg and builds `codex resume <uuid>` server-side; raw pasted command text is never executed or persisted as executable input.
 
 When `Save & close` is requested, `SessionManager` asks the adapter to send `tmux send-keys -t <known-session> C-u '/quit' Enter`. SSH sessions send that through a separate authenticated SSH control command; local sessions run local `tmux send-keys` directly with argv. If Codex does not exit after the first wait, the adapter sends `/exit` the same way. The manager also watches the local process and can poll `tmux has-session` for the known session name. On clean exit, it strips ANSI escape sequences from a bounded rolling output buffer and stores `session-id` only if a safe id was printed; otherwise it stores `last-in-cwd`. Timeout or persistence failure stores `not-captured` with a reason. `Delete` removes the card/session row without deleting resume memory; `Forget resume` marks the matching resume memory forgotten.
 
@@ -106,7 +106,7 @@ Failed auth audit metadata records pathnames without query strings so accidental
 
 The SSH/tmux adapter builds OpenSSH argv arrays directly and prefers `/usr/bin/ssh` on macOS when present. Alias mode appends the allowlisted alias. Structured mode appends `-i <resolved-key-path> -o IdentitiesOnly=yes -p <port> <user>@<host>`, including port 22 as `-p 22`; it never formats the target as `user@host:port`. Both modes keep `StrictHostKeyChecking=yes` and never accept browser-provided SSH options.
 
-The local-tmux adapter builds local `tmux` argv arrays directly and requires `node-pty` for production interaction and resize. It starts or attaches with `tmux new-session -A -s <safe-name> 'cd <safe-local-cwd> && exec codex...'`, where the cwd is a validated allowlisted local path and the Codex command comes only from server-side config. Local project discovery is owner-authenticated, lists immediate child directories under `CODEX_MUX_LOCAL_PROJECT_ROOTS`, skips hidden directories and symlinks, and does not read project contents.
+The local-tmux adapter builds local `tmux` argv arrays directly and requires `node-pty` for production interaction and resize. Local startup preflight validates the target config, exact cwd existence, directory type, cwd allowlist, `node-pty`, `tmux`, and Codex command resolution before creating a terminal card. The backend resolves local executables through the process `PATH`, common macOS install paths, `$HOME/.local/bin`, `$HOME/bin`, and optional `CODEX_MUX_LOCAL_PATH_EXTRA`; the browser never supplies executable names. The adapter starts or attaches with `tmux new-session -A -s <safe-name> 'cd <safe-local-cwd> && exec codex...'`, where the cwd is a validated allowlisted local path and the Codex command comes only from server-side config. Local project discovery is owner-authenticated, lists immediate child directories under `CODEX_MUX_LOCAL_PROJECT_ROOTS`, skips hidden directories and symlinks, and does not read project contents.
 
 ## Why tmux
 

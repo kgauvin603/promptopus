@@ -1,5 +1,6 @@
 import { isLoopbackBindHost, loadEnv, resolvedHostsFile, resolvedSshKeysFile, runtimeMode } from "./config/env.js";
 import { buildApp } from "./app.js";
+import { resolveCodexCommand, resolveTmuxExecutable } from "./config/localCommands.js";
 
 try {
   const env = loadEnv();
@@ -42,6 +43,8 @@ try {
 }
 
 function printStartupSummary(env: ReturnType<typeof loadEnv>): void {
+  const tmuxPath = resolveTmuxExecutable(env.CODEX_MUX_LOCAL_PATH_EXTRA);
+  const codexPath = resolveCodexCommand("codex", env.CODEX_MUX_LOCAL_PATH_EXTRA)?.executable ?? null;
   console.log([
     "codex-mux startup summary",
     `  mode: ${runtimeMode(env)}`,
@@ -50,8 +53,11 @@ function printStartupSummary(env: ReturnType<typeof loadEnv>): void {
     `  public origin: ${env.CODEX_MUX_PUBLIC_ORIGIN}`,
     `  hosts file: ${resolvedHostsFile(env)}`,
     `  ssh keys file: ${resolvedSshKeysFile(env)}`,
+    `  local tmux: ${tmuxPath ?? "not found"}`,
+    `  local codex: ${codexPath ?? "not found"}`,
     `  local URL: http://${env.CODEX_MUX_HOST}:${env.CODEX_MUX_PORT}`
   ].join("\n"));
+  if (!tmuxPath) console.warn("Local project sessions are disabled until tmux is installed.");
 }
 
 function printNonLoopbackWarning(host: string): void {

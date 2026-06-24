@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const runtime = await import("../../../scripts/lib/local-runtime.mjs");
 
@@ -44,7 +45,7 @@ test("local stop cleans stale runtime files without deleting persistent state", 
 test("wrapper content and status output do not expose owner token or private key material", async () => {
   const repoRoot = await createLocalRuntimeFixture("codex-mux-wrapper-redaction-test-");
   try {
-    const token = "test-owner-token-secret-1234567890";
+    const token = "<test-owner-token>";
     const privateKeyMarker = "PRIVATE KEY";
     const wrapper = runtime.buildWrapperContent(repoRoot, "local:start");
     const statusText = runtime.formatLocalStatus(runtime.collectLocalStatus(repoRoot));
@@ -72,6 +73,14 @@ test("preservation list includes local config, keys, state, audit, and env", () 
   ]));
 });
 
+test("doctor reports local tmux install guidance", () => {
+  const doctorSource = fs.readFileSync(fileURLToPath(new URL("../../../scripts/doctor.mjs", import.meta.url)), "utf8");
+  assert.match(doctorSource, /brew install tmux/);
+  assert.match(doctorSource, /BLOCKING for local project sessions/);
+  assert.match(doctorSource, /CODEX_MUX_LOCAL_PATH_EXTRA/);
+  assert.match(doctorSource, /\/opt\/homebrew\/bin searched/);
+});
+
 test("save-stop requests the save-close endpoint before stopping", async () => {
   const repoRoot = await createLocalRuntimeFixture("codex-mux-save-stop-test-");
   try {
@@ -90,7 +99,7 @@ test("save-stop requests the save-close endpoint before stopping", async () => {
       },
       fetchImpl: async (url: string, init: { headers?: Record<string, string> } = {}) => {
         calls.push(url);
-        assert.equal(init.headers?.Authorization, "Bearer test-owner-token-secret-1234567890");
+        assert.equal(init.headers?.Authorization, "Bearer <test-owner-token>");
         if (url.endsWith("/api/sessions/save-close-active")) {
           return responseJson({ ok: true, requested: ["session-1"], skipped: [] });
         }
@@ -118,7 +127,7 @@ async function createLocalRuntimeFixture(prefix: string): Promise<string> {
   await writeFile(path.join(repoRoot, ".env.local"), [
     "CODEX_MUX_HOST=127.0.0.1",
     "CODEX_MUX_PORT=4321",
-    "CODEX_MUX_OWNER_TOKEN=test-owner-token-secret-1234567890",
+    "CODEX_MUX_OWNER_TOKEN=<test-owner-token>",
     ""
   ].join("\n"));
   await writeFile(path.join(repoRoot, "config", "hosts.local.json"), JSON.stringify({

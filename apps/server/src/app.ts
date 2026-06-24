@@ -42,7 +42,8 @@ export async function buildApp(env: AppEnv) {
     maxLiveSessions: env.CODEX_MUX_MAX_LIVE_SESSIONS,
     maxSessionsPerHost: env.CODEX_MUX_MAX_SESSIONS_PER_HOST,
     idleTimeoutMs: env.CODEX_MUX_IDLE_TIMEOUT_MS,
-    saveCloseTimeoutMs: env.CODEX_MUX_SAVE_CLOSE_TIMEOUT_MS
+    saveCloseTimeoutMs: env.CODEX_MUX_SAVE_CLOSE_TIMEOUT_MS,
+    localPathExtra: env.CODEX_MUX_LOCAL_PATH_EXTRA
   });
   const wss = createTerminalSocketServer({
     auth,
@@ -220,7 +221,8 @@ export async function buildApp(env: AppEnv) {
         hostRegistry,
         hostId,
         cwd,
-        sshBatchMode: env.sshBatchMode
+        sshBatchMode: env.sshBatchMode,
+        localPathExtra: env.CODEX_MUX_LOCAL_PATH_EXTRA
       });
       auditLog.write({
         type: "host.tested",

@@ -15,7 +15,7 @@ export type ConnectionState = "idle" | "connecting" | "connected" | "disconnecte
 
 const INITIAL_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5_000;
-const DEFAULT_MAX_LIVE_SESSIONS = 4;
+const DEFAULT_MAX_LIVE_SESSIONS = 6;
 export const RECONNECTING_ERROR = "WebSocket disconnected; retrying...";
 
 export interface CreateSessionInput {
@@ -375,6 +375,10 @@ export function useTerminalSocket(token: string | null) {
     send({ type: "clearEndedSessions", requestId: crypto.randomUUID() });
   }, [send]);
 
+  const clearNotCapturedResumeMemory = useCallback(() => {
+    send({ type: "clearNotCapturedResumeMemory", requestId: crypto.randomUUID() });
+  }, [send]);
+
   const clearPreflightFailure = useCallback(() => {
     setPreflightFailure(null);
   }, []);
@@ -423,6 +427,7 @@ export function useTerminalSocket(token: string | null) {
     resize,
     terminate,
     clearFailedSessions,
+    clearNotCapturedResumeMemory,
     clearPreflightFailure,
     subscribeOutput
   };

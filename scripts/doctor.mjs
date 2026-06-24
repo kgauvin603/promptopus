@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const root = findRepoRoot(process.cwd());
@@ -25,7 +26,24 @@ function check(name, fn, required = true) {
 }
 
 function command(name, args = ["--version"]) {
-  return execFileSync(name, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim().split("\n")[0];
+  const resolved = resolveLocalExecutable(name);
+  return execFileSync(resolved ?? name, args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, PATH: localPathEnv() }
+  }).trim().split("\n")[0];
+}
+
+function localTool(name, args = ["--version"]) {
+  const resolved = resolveLocalExecutable(name);
+  if (!resolved) {
+    throw new Error(`not found; searched PATH entries: ${localSearchPaths().join(", ")}${localPathHint()}`);
+  }
+  return `${resolved} ${command(name, args)}`;
+}
+
+function localPathHint() {
+  return `; /opt/homebrew/bin searched: ${localSearchPaths().includes("/opt/homebrew/bin") ? "yes" : "no"}; CODEX_MUX_LOCAL_PATH_EXTRA: ${localPathExtra() ? "set" : "not set"}`;
 }
 
 function firstDiagnosticLine(error) {
@@ -111,6 +129,48 @@ function isEnvFlagEnabled(name) {
   return value === "true" || value === "1";
 }
 
+function localPathExtra() {
+  return envValue("CODEX_MUX_LOCAL_PATH_EXTRA") ?? "";
+}
+
+function localSearchPaths() {
+  const candidates = [
+    ...localPathExtra().split(":"),
+    process.env.PATH ?? "",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    path.join(os.homedir(), ".local", "bin"),
+    path.join(os.homedir(), "bin")
+  ].flatMap((entry) => entry.split(":"));
+  return [...new Set(candidates.map((entry) => entry.trim()).filter(Boolean))];
+}
+
+function localPathEnv() {
+  return localSearchPaths().join(":");
+}
+
+function resolveLocalExecutable(nameOrPath) {
+  if (nameOrPath.startsWith("/")) return isExecutable(nameOrPath) ? nameOrPath : null;
+  for (const dir of localSearchPaths()) {
+    const candidate = path.join(dir, nameOrPath);
+    if (isExecutable(candidate)) return candidate;
+  }
+  return null;
+}
+
+function isExecutable(file) {
+  try {
+    const stats = fs.statSync(file);
+    if (!stats.isFile()) return false;
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findRepoRoot(start) {
   let current = path.resolve(start);
   while (true) {
@@ -150,8 +210,17 @@ function inspectHostsFile(file) {
 check("Node.js", () => command("node"));
 check("npm", () => command("npm"));
 check("ssh", () => command("ssh", ["-V"]), requiresSshTooling);
-check("tmux", () => command("tmux", ["-V"]), false);
-check("codex", () => command("codex", ["--version"]), false);
+check("tmux", () => localTool("tmux", ["-V"]), false);
+check("codex", () => localTool("codex", ["--version"]), false);
+check("local tmux requirement", () => {
+  const localTargets = enabledLocalProjectTargets();
+  if (localTargets.length === 0) return "no enabled local project targets";
+  const resolved = resolveLocalExecutable("tmux");
+  if (!resolved) {
+    throw new Error(`BLOCKING for local project sessions: tmux is required on this Mac. Install with: brew install tmux. Verify with: command -v tmux && tmux -V${localPathHint()}`);
+  }
+  return `enabled local targets: ${localTargets.map((host) => host.id).join(", ")}; tmux: ${resolved}`;
+}, false);
 check("node-pty", () => probeNodePty(), requiresSshTooling && !allowPipedSshFallback);
 check(".env.local", () => {
   if (!fs.existsSync(path.join(root, ".env.local"))) throw new Error("missing; run npm run init:local");
@@ -179,6 +248,30 @@ check("ssh key vault", () => {
   if (mode !== 0o700) throw new Error(`expected mode 0700, found 0${mode.toString(8)}`);
   return path.relative(root, dir);
 });
+check("local project roots", () => {
+  const roots = (envValue("CODEX_MUX_LOCAL_PROJECT_ROOTS") ?? "").split(":").map((entry) => entry.trim()).filter(Boolean);
+  if (roots.length === 0) return "none configured";
+  const missing = roots.filter((entry) => !fs.existsSync(entry) || !fs.lstatSync(entry).isDirectory());
+  if (missing.length > 0) throw new Error(`missing or not directories: ${missing.join(", ")}`);
+  return roots.join(", ");
+}, false);
+check("local project targets", () => {
+  if (!fs.existsSync(hostsFile)) return "hosts file missing";
+  const localHosts = enabledLocalProjectTargets();
+  if (localHosts.length === 0) return "none enabled";
+  const missing = localHosts
+    .map((host) => ({ id: host.id, cwd: host.defaultCwd }))
+    .filter((host) => typeof host.cwd !== "string" || !fs.existsSync(host.cwd) || !fs.lstatSync(host.cwd).isDirectory());
+  if (missing.length > 0) throw new Error(missing.map((host) => `${host.id}: ${host.cwd}`).join(", "));
+  return localHosts.map((host) => `${host.id}: ${host.defaultCwd}`).join(", ");
+}, false);
+
+function enabledLocalProjectTargets() {
+  if (!fs.existsSync(hostsFile)) return [];
+  const parsed = JSON.parse(fs.readFileSync(hostsFile, "utf8"));
+  const hosts = Array.isArray(parsed.hosts) ? parsed.hosts : [];
+  return hosts.filter((host) => host?.enabled !== false && host?.adapter === "local-tmux-codex");
+}
 
 let hasFailure = false;
 for (const item of checks) {

@@ -8,6 +8,7 @@ import type { SessionSummary, TerminalSize } from "@codex-mux/shared/protocol";
 import { AuditLog } from "../src/db/auditLog.js";
 import { SessionStore } from "../src/db/sessionStore.js";
 import { HostRegistry } from "../src/config/hostRegistry.js";
+import { resolveTmuxExecutable } from "../src/config/localCommands.js";
 import { SessionManager, type TerminalProcessFactoryInput } from "../src/sessions/SessionManager.js";
 import type { TerminalExit, TerminalProcess } from "../src/sessions/TerminalProcess.js";
 
@@ -396,7 +397,7 @@ test("manager enforces max live sessions and lets errored sessions stop counting
       sessionStore: store,
       sshBatchMode: true,
       maxSessions: 8,
-      maxLiveSessions: 4,
+      maxLiveSessions: 6,
       maxSessionsPerHost: 8,
       idleTimeoutMs: 0,
       processFactory: () => {
@@ -418,8 +419,10 @@ test("manager enforces max live sessions and lets errored sessions stop counting
     create("two");
     create("three", "localbox", "/Users/you/Projects/app");
     create("four", "localbox", "/Users/you/Projects/app");
+    create("five", "localbox", "/Users/you/Projects/app");
+    create("six", "localbox", "/Users/you/Projects/app");
 
-    assert.throws(() => create("five"), /Maximum 4 live terminal sessions/);
+    assert.throws(() => create("seven"), /Maximum 6 live terminal sessions reached/);
 
     processes[0]?.fail(1);
     const replacement = create("replacement");
@@ -1113,6 +1116,173 @@ test("imported resume memory starts with validated session id while list output 
     assert.equal(forgotten?.status, "forgotten");
     assert.equal(store.getAvailableResumeMemory("myproject-local", "/Users/you/Projects/MyProject", "myproject"), null);
     assert.equal(await readFile(marker, "utf8"), "project content");
+    store.close();
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("external resume memory is keyed by exact target cwd and session name", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-external-resume-key-test-"));
+  const hostsFile = "hosts.local.json";
+
+  try {
+    await writeFile(path.join(repoRoot, hostsFile), JSON.stringify({
+      hosts: [{
+        id: "app-a-local",
+        label: "App A local",
+        defaultCwd: "/Users/you/Projects/AppA",
+        allowedCwds: ["/Users/you/Projects/AppA", "/Users/you/Projects/AppA/nested"],
+        codexCommand: "codex",
+        enabled: true,
+        adapter: "local-tmux-codex"
+      }, {
+        id: "app-b-local",
+        label: "App B local",
+        defaultCwd: "/Users/you/Projects/AppB",
+        allowedCwds: ["/Users/you/Projects/AppB"],
+        codexCommand: "codex",
+        enabled: true,
+        adapter: "local-tmux-codex"
+      }]
+    }));
+
+    const store = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
+    const manager = new SessionManager({
+      hostRegistry: HostRegistry.load(hostsFile, repoRoot),
+      auditLog: { write() { /* test no-op */ } } as never,
+      sessionStore: store,
+      sshBatchMode: true,
+      maxSessions: 8,
+      maxSessionsPerHost: 4,
+      idleTimeoutMs: 0,
+      processFactory: () => new FakeTerminalProcess()
+    });
+
+    manager.importExternalResumeMemory({
+      hostId: "app-a-local",
+      cwd: "/Users/you/Projects/AppA",
+      sessionName: "work",
+      sessionId: "00000000-0000-0000-0000-000000000001",
+      actor: "test"
+    });
+    manager.importExternalResumeMemory({
+      hostId: "app-a-local",
+      cwd: "/Users/you/Projects/AppA/nested",
+      sessionName: "work",
+      sessionId: "00000000-0000-0000-0000-000000000002",
+      actor: "test"
+    });
+    manager.importExternalResumeMemory({
+      hostId: "app-a-local",
+      cwd: "/Users/you/Projects/AppA",
+      sessionName: "other",
+      sessionId: "00000000-0000-0000-0000-000000000003",
+      actor: "test"
+    });
+    manager.importExternalResumeMemory({
+      hostId: "app-b-local",
+      cwd: "/Users/you/Projects/AppB",
+      sessionName: "work",
+      sessionId: "00000000-0000-0000-0000-000000000004",
+      actor: "test"
+    });
+
+    assert.equal(store.getAvailableResumeMemory("app-a-local", "/Users/you/Projects/AppA", "work")?.resumeArg?.endsWith("0001"), true);
+    assert.equal(store.getAvailableResumeMemory("app-a-local", "/Users/you/Projects/AppA/nested", "work")?.resumeArg?.endsWith("0002"), true);
+    assert.equal(store.getAvailableResumeMemory("app-a-local", "/Users/you/Projects/AppA", "other")?.resumeArg?.endsWith("0003"), true);
+    assert.equal(store.getAvailableResumeMemory("app-b-local", "/Users/you/Projects/AppB", "work")?.resumeArg?.endsWith("0004"), true);
+    assert.equal(new Set(store.listResumeMemory().map((memory) => memory.id)).size, 4);
+    store.close();
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("missing local tmux blocks local session creation without not-captured resume memory", async () => {
+  if (resolveTmuxExecutable("")) return;
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-missing-local-tmux-create-test-"));
+  const hostsFile = "hosts.local.json";
+
+  try {
+    const cwd = path.join(repoRoot, "project");
+    await writeFile(path.join(repoRoot, "hosts.local.json"), JSON.stringify({
+      hosts: [{
+        id: "local-project",
+        label: "Local Project",
+        defaultCwd: cwd,
+        allowedCwds: [cwd],
+        codexCommand: "codex",
+        enabled: true,
+        adapter: "local-tmux-codex"
+      }]
+    }));
+
+    const store = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
+    const manager = new SessionManager({
+      hostRegistry: HostRegistry.load(hostsFile, repoRoot),
+      auditLog: { write() { /* test no-op */ } } as never,
+      sessionStore: store,
+      sshBatchMode: true,
+      maxSessions: 8,
+      maxSessionsPerHost: 4,
+      idleTimeoutMs: 0
+    });
+
+    assert.throws(() => manager.create({
+      hostId: "local-project",
+      cwd,
+      name: "work",
+      size: { cols: 120, rows: 32 },
+      actor: "test",
+      preflightSkipped: true
+    }, () => undefined), /brew install tmux/);
+    assert.equal(manager.list().length, 0);
+    assert.equal(manager.listResumeMemory().length, 0);
+    store.close();
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("clearing not-captured resume memory preserves available imported memory", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-clear-not-captured-test-"));
+
+  try {
+    const store = new SessionStore("./.local/state/codex-mux.sqlite", repoRoot);
+    const now = "2026-06-23T12:00:00.000Z";
+    store.upsertResumeMemory({
+      id: "available-memory",
+      hostId: "local-project",
+      cwd: "/Users/you/Projects/App",
+      sessionName: "work",
+      strategy: "session-id",
+      resumeArg: "00000000-0000-0000-0000-000000000001",
+      resumeArgPreview: "00000000...0001",
+      displayResumeCommand: "codex resume 00000000-0000-0000-0000-000000000001",
+      status: "available",
+      source: "external-import",
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertResumeMemory({
+      id: "not-captured-memory",
+      hostId: "local-project",
+      cwd: "/Users/you/Projects/App",
+      sessionName: "failed",
+      strategy: "unavailable",
+      status: "not-captured",
+      source: "captured",
+      reason: "startup failed",
+      createdAt: now,
+      updatedAt: now
+    });
+
+    const cleared = store.clearNotCapturedResumeMemory();
+    assert.equal(cleared.length, 1);
+    assert.equal(cleared[0]?.status, "forgotten");
+    assert.equal(store.getAvailableResumeMemory("local-project", "/Users/you/Projects/App", "work")?.status, "available");
+    assert.equal(store.getResumeMemory("local-project", "/Users/you/Projects/App", "failed")?.status, "forgotten");
     store.close();
   } finally {
     await rm(repoRoot, { recursive: true, force: true });
