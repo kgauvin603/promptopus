@@ -1,11 +1,14 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import type { AdapterKind, HostDiagnosticCheck, HostDiagnosticResult, HostSummary, LocalProjectSummary, SshKeySummary } from "@codex-mux/shared/protocol";
-import { deleteHost, fetchLocalProjects, fetchSshKeys, saveHost, testHost, type HostFormPayload } from "../api/client.js";
+import { deleteHost, saveHost, testHost, type HostFormPayload } from "../api/client.js";
 
 interface Props {
   token: string;
   hosts: HostSummary[];
-  refreshKey: number;
+  sshKeys: SshKeySummary[];
+  localProjects: LocalProjectSummary[];
+  setupLoading: boolean;
+  setupError: string | null;
   onChanged(): void;
 }
 
@@ -50,32 +53,13 @@ const emptyForm: FormState = {
   tmuxPrefix: "codex-mux"
 };
 
-export function SavedHostsPanel({ token, hosts, refreshKey, onChanged }: Props) {
-  const [keys, setKeys] = useState<SshKeySummary[]>([]);
-  const [localProjects, setLocalProjects] = useState<LocalProjectSummary[]>([]);
+export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoading, setupError, onChanged }: Props) {
   const [form, setForm] = useState<FormState>(emptyForm);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [diagnostics, setDiagnostics] = useState<DiagnosticViewState | null>(null);
-  const enabledKeys = useMemo(() => keys.filter((key) => key.enabled), [keys]);
-
-  useEffect(() => {
-    let cancelled = false;
-    Promise.all([fetchSshKeys(token), fetchLocalProjects(token)])
-      .then(([nextKeys, nextProjects]) => {
-        if (!cancelled) {
-          setKeys(nextKeys);
-          setLocalProjects(nextProjects);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [token, refreshKey]);
+  const enabledKeys = useMemo(() => sshKeys.filter((key) => key.enabled), [sshKeys]);
 
   useEffect(() => {
     if (!form.identityKeyId && enabledKeys[0]) {
@@ -116,20 +100,49 @@ export function SavedHostsPanel({ token, hosts, refreshKey, onChanged }: Props) 
     setForm({ ...emptyForm, identityKeyId: enabledKeys[0]?.id ?? "" });
   };
 
-  const useLocalProject = (project: LocalProjectSummary) => {
+  const useLocalProject = async (project: LocalProjectSummary) => {
     setDiagnostics(null);
     setMessage("");
     setError("");
-    setForm((current) => ({
-      ...current,
+    const existing = hosts.find((host) =>
+      host.adapter === "local-tmux-codex" &&
+      (host.defaultCwd === project.absolutePath || host.allowedCwds.includes(project.absolutePath))
+    );
+    if (existing) {
+      edit(existing);
+      setMessage(`Loaded existing local project target ${existing.label}.`);
+      return;
+    }
+
+    const nextForm: FormState = {
+      ...form,
+      existingId: "",
       id: safeHostId(project.name),
-      label: project.name,
+      label: `${project.name} local`,
       mode: "local",
+      enabled: true,
+      sshAlias: "",
+      sshHost: "",
+      sshPort: "22",
+      sshUser: "",
+      identityKeyId: "",
       defaultCwd: project.absolutePath,
       allowedCwds: project.absolutePath,
-      codexCommand: current.codexCommand || "codex",
+      codexCommand: form.codexCommand || "codex",
       tmuxPrefix: "codex-mux-local"
-    }));
+    };
+    setForm(nextForm);
+    setBusy(true);
+    try {
+      const saved = await saveHost(token, buildPayload(nextForm));
+      setMessage(`Added ${saved.label}. It is now available in Start session.`);
+      setForm((current) => ({ ...current, existingId: saved.id, id: saved.id, label: saved.label }));
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const submit = async (event: FormEvent) => {
@@ -197,7 +210,7 @@ export function SavedHostsPanel({ token, hosts, refreshKey, onChanged }: Props) 
     }
   };
 
-  const manualCommands = diagnostics ? manualDiagnosticCommands(diagnostics.host, keys, diagnostics.result) : [];
+  const manualCommands = diagnostics ? manualDiagnosticCommands(diagnostics.host, sshKeys, diagnostics.result) : [];
 
   return (
     <section className="management-panel" aria-labelledby="saved-hosts-heading">
@@ -210,6 +223,8 @@ export function SavedHostsPanel({ token, hosts, refreshKey, onChanged }: Props) 
       </div>
 
       <div className="resource-list">
+        {setupLoading ? <div className="resource-empty">Loading saved hosts through REST...</div> : null}
+        {setupError ? <div className="inline-notice error" role="alert">{setupError}</div> : null}
         {hosts.map((host) => (
           <div className="resource-row" key={host.id}>
             <div>
@@ -291,7 +306,7 @@ export function SavedHostsPanel({ token, hosts, refreshKey, onChanged }: Props) 
 
         <label>
           Default cwd
-          <input value={form.defaultCwd} onChange={(event) => setField("defaultCwd", event.target.value)} required placeholder={form.mode === "local" ? "/Users/you/Projects/codex-mux" : "/home/opc"} />
+          <input value={form.defaultCwd} onChange={(event) => setField("defaultCwd", event.target.value)} required placeholder={form.mode === "local" ? "/Users/you/Projects/MyProject" : "/home/opc"} />
         </label>
         <label>
           Allowed cwd list
@@ -318,8 +333,8 @@ export function SavedHostsPanel({ token, hosts, refreshKey, onChanged }: Props) 
                 <span><code>{project.absolutePath}</code></span>
                 <span>{project.allowlisted ? "Already allowlisted" : "Available to add"}</span>
               </div>
-              <button type="button" onClick={() => useLocalProject(project)} disabled={busy}>
-                Use project
+              <button type="button" onClick={() => void useLocalProject(project)} disabled={busy}>
+                {project.allowlisted ? "Edit target" : "Use project"}
               </button>
             </div>
           ))}
@@ -439,5 +454,6 @@ function buildPayload(form: FormState): HostFormPayload {
 
 function safeHostId(input: string): string {
   const cleaned = input.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
-  return cleaned ? `local-${cleaned}` : "local-project";
+  if (!cleaned) return "local-project";
+  return cleaned.endsWith("-local") ? cleaned : `${cleaned}-local`;
 }

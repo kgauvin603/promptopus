@@ -1,34 +1,21 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useState } from "react";
 import type { SshKeySummary } from "@codex-mux/shared/protocol";
-import { deleteSshKey, fetchSshKeys, importSshKey } from "../api/client.js";
+import { deleteSshKey, importSshKey } from "../api/client.js";
 
 interface Props {
   token: string;
-  refreshKey: number;
+  keys: SshKeySummary[];
+  setupLoading: boolean;
+  setupError: string | null;
   onChanged(): void;
 }
 
-export function SshKeysPanel({ token, refreshKey, onChanged }: Props) {
-  const [keys, setKeys] = useState<SshKeySummary[]>([]);
+export function SshKeysPanel({ token, keys, setupLoading, setupError, onChanged }: Props) {
   const [label, setLabel] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-
-  useEffect(() => {
-    let cancelled = false;
-    fetchSshKeys(token)
-      .then((next) => {
-        if (!cancelled) setKeys(next);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [token, refreshKey]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -94,9 +81,12 @@ export function SshKeysPanel({ token, refreshKey, onChanged }: Props) {
 
       {message ? <div className="inline-notice success" role="status">{message}</div> : null}
       {error ? <div className="inline-notice error" role="alert">{error}</div> : null}
+      {setupError ? <div className="inline-notice error" role="alert">{setupError}</div> : null}
 
       <div className="resource-list">
-        {keys.length === 0 ? (
+        {setupLoading ? (
+          <div className="resource-empty">Loading SSH keys through REST...</div>
+        ) : keys.length === 0 ? (
           <div className="resource-empty">No SSH keys imported.</div>
         ) : keys.map((key) => (
           <div className="resource-row" key={key.id}>

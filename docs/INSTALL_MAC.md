@@ -61,6 +61,18 @@ npm run build
 `npm run init:local` creates ignored local files such as `.env.local`,
 `config/hosts.local.json`, `config/ssh-keys.local.json`, and `.local/`.
 
+Promptopus-managed Codex launches disable Codex TUI animations and the terminal
+assistant by default using CLI config overrides. `init:local` writes these
+defaults for new installs:
+
+```dotenv
+CODEX_MUX_CODEX_TUI_ANIMATIONS=false
+CODEX_MUX_CODEX_TUI_PET=disabled
+```
+
+To opt back into your normal Codex TUI preferences, set either value to
+`inherit` in `.env.local`, then restart Promptopus.
+
 ## Start, open, stop
 
 Start:
@@ -108,6 +120,8 @@ session.
 
 Local project sessions do not use SSH. They run local `tmux` and local Codex as
 your macOS user.
+
+For long prompts, use the session card's `Send prompt` button instead of pasting directly into the terminal. It shows approximate token counts, warns at configurable thresholds, and chunks the prompt through the backend. For local Mac project sessions, `Save to project and send reference` saves the full prompt under `.codex/specifications/` inside the selected project and sends Codex a short reference instruction instead.
 
 ## Add a remote SSH host
 

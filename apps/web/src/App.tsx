@@ -13,22 +13,20 @@ import {
   type WorkbenchPanelId,
   workbenchPanelStorageKey
 } from "./components/workbenchState.js";
-import { RECONNECTING_ERROR, useTerminalSocket } from "./hooks/useTerminalSocket.js";
+import { RECONNECTING_ERROR, SOCKET_AUTH_FAILED_MESSAGE, SOCKET_BACKEND_UNAVAILABLE_MESSAGE, useTerminalSocket } from "./hooks/useTerminalSocket.js";
 
 export function App() {
   const { token, saveToken, clearToken } = useOwnerToken();
   const mux = useTerminalSocket(token);
-  const [managementRefreshKey, setManagementRefreshKey] = useState(0);
-  const reconnecting = mux.connectionState === "connecting" || mux.lastError === RECONNECTING_ERROR;
-  const connectionIssue = mux.connectionState === "disconnected" || mux.connectionState === "error" || reconnecting;
+  const reconnecting = mux.connectionState === "connecting" || mux.connectionState === "reconnecting" || mux.lastError === RECONNECTING_ERROR;
+  const connectionIssue = mux.connectionState !== "idle" && mux.connectionState !== "connected";
   const showConnectionNotice = connectionIssue && (reconnecting || !mux.connected);
-  const showGlobalError = mux.lastError && !reconnecting && !mux.preflightFailure;
-  const connectionLabel = mux.connected ? "connected" : reconnecting ? "reconnecting" : mux.connectionState;
+  const showGlobalError = mux.lastError && !reconnecting && !mux.preflightFailure && mux.connectionState !== "auth-failed" && mux.connectionState !== "backend-unavailable";
+  const connectionLabel = mux.connected ? "connected" : formatConnectionState(mux.connectionState);
   const liveSessionCount = liveWorkbenchSessionCount(mux.sessions);
   const maxLiveSessions = mux.maxLiveSessions ?? DEFAULT_MAX_LIVE_SESSIONS;
   const atLiveSessionLimit = isAtLiveSessionLimit(liveSessionCount, maxLiveSessions);
   const refreshManagement = () => {
-    setManagementRefreshKey((value) => value + 1);
     mux.reconnect();
   };
   const startPreflightFailureAnyway = () => {
@@ -43,9 +41,9 @@ export function App() {
   return (
     <div className="app-shell">
       <header className="app-header">
-        <div>
-          <div className="eyebrow">local-only privileged infrastructure</div>
-          <h1>codex-mux</h1>
+        <div className="app-identity">
+          <img className="promptopus-logo" src="/promptopus-icon-192.png" alt="" aria-hidden="true" />
+          <h1>Promptopus</h1>
         </div>
         <div className="header-actions">
           <span className="security-pill" aria-label="Security scope">Local only</span>
@@ -57,7 +55,7 @@ export function App() {
             Socket: {connectionLabel}
           </span>
           <button type="button" onClick={mux.reconnect}>Reconnect socket</button>
-          <button type="button" onClick={clearToken}>Lock</button>
+          <button type="button" className="lock-action" onClick={clearToken}>Lock</button>
         </div>
       </header>
 
@@ -73,11 +71,10 @@ export function App() {
         </div>
         {showConnectionNotice ? (
           <div className="connection-banner" role="status" aria-live="polite">
-            {reconnecting
-              ? "Waiting for the local backend; sessions remain listed and the socket will retry automatically."
-              : "The terminal socket is disconnected. Confirm the backend is running, then reconnect."}
+            {socketNoticeText(mux.connectionState, mux.hosts.length)}
             </div>
         ) : null}
+        {mux.setupError ? <div className="error-banner" role="alert">{mux.setupError}</div> : null}
         {showGlobalError ? <div className="error-banner" role="alert">{mux.lastError}</div> : null}
         {atLiveSessionLimit ? (
           <div className="connection-banner" role="status">
@@ -94,6 +91,11 @@ export function App() {
           onAttach={mux.attachSession}
           onDetach={mux.detachSession}
           onSaveAndClose={mux.saveAndCloseSession}
+          onSendPrompt={mux.sendPrompt}
+          promptThresholds={mux.promptThresholds}
+          terminalLayout={mux.terminalLayout}
+          codexContext={mux.codexContext}
+          promptSendStatuses={mux.promptSendStatuses}
           onDelete={mux.deleteSession}
           onForgetResume={mux.forgetResumeMemory}
           onTerminate={mux.terminate}
@@ -108,6 +110,7 @@ export function App() {
             hosts={mux.hosts}
             resumeMemory={mux.resumeMemory}
             disabled={!mux.connected}
+            socketMessage={mux.connected ? null : socketNoticeText(mux.connectionState, mux.hosts.length)}
             liveSessionCount={liveSessionCount}
             maxLiveSessions={maxLiveSessions}
             preflightFailure={mux.preflightFailure}
@@ -119,10 +122,18 @@ export function App() {
 
         <div className="management-grid" aria-label="SSH key, saved host, and resume management">
           <CollapsiblePanel panelId="hosts" title="Hosts" defaultOpen={false}>
-            <SavedHostsPanel token={token} hosts={mux.hosts} refreshKey={managementRefreshKey} onChanged={refreshManagement} />
+            <SavedHostsPanel
+              token={token}
+              hosts={mux.hosts}
+              sshKeys={mux.sshKeys}
+              localProjects={mux.localProjects}
+              setupLoading={mux.setupLoading}
+              setupError={mux.setupError}
+              onChanged={refreshManagement}
+            />
           </CollapsiblePanel>
           <CollapsiblePanel panelId="ssh-keys" title="SSH keys" defaultOpen={false}>
-            <SshKeysPanel token={token} refreshKey={managementRefreshKey} onChanged={refreshManagement} />
+            <SshKeysPanel token={token} keys={mux.sshKeys} setupLoading={mux.setupLoading} setupError={mux.setupError} onChanged={refreshManagement} />
           </CollapsiblePanel>
           <CollapsiblePanel panelId="resume-memory" title="Resume memory" defaultOpen={false}>
             <ResumeMemoryPanel
@@ -138,6 +149,23 @@ export function App() {
       </section>
     </div>
   );
+}
+
+function formatConnectionState(state: string): string {
+  if (state === "auth-failed") return "auth failed";
+  if (state === "backend-unavailable") return "backend unavailable";
+  return state;
+}
+
+function socketNoticeText(state: string, hostCount: number): string {
+  if (state === "auth-failed") return SOCKET_AUTH_FAILED_MESSAGE;
+  if (state === "backend-unavailable") return SOCKET_BACKEND_UNAVAILABLE_MESSAGE;
+  if (state === "connecting" || state === "reconnecting") {
+    return hostCount > 0
+      ? "Terminal socket reconnecting. Saved hosts are still available; starting sessions requires the socket."
+      : "Terminal socket reconnecting. Setup data will load through REST when the backend is available.";
+  }
+  return "The terminal socket is disconnected. Saved setup data stays available; reconnect before starting live sessions.";
 }
 
 function CollapsiblePanel({

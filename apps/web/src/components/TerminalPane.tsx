@@ -1,15 +1,27 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import type { SessionSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { PromptSendStatus, SendPromptInput } from "../hooks/useTerminalSocket.js";
+import {
+  buildReferencePrompt,
+  defaultSpecificationFilename,
+  evaluatePromptRisk,
+  joinProjectRelativePath,
+  normalizePromptThresholds,
+  promptMetrics
+} from "../prompt/promptSafety.js";
 import {
   appendPausedOutput,
   canAutoAttachSession,
   canAttachSession,
+  canRequestSaveAndClose,
+  canSendPrompt,
   canTerminateSession,
   DEFAULT_TERMINAL_SIZE,
   emptyPausedOutputBuffer,
   formatSessionTimestamp,
+  shouldShowSaveAndClose,
   sessionInfoText,
   terminalSizeOrDefault,
   terminalSizesEqual,
@@ -22,18 +34,27 @@ interface Props {
   connected: boolean;
   focused: boolean;
   fullscreen: boolean;
+  collapsed: boolean;
+  layoutVersion: string;
   onFocus(): void;
+  onToggleCollapsed(): void;
   onToggleFullscreen(): void;
   onInput(sessionId: string, data: string): void;
   onResize(sessionId: string, size: TerminalSize): void;
   onAttach(sessionId: string, size: TerminalSize): void;
   onDetach(sessionId: string): void;
   onSaveAndClose(sessionId: string): void;
+  onSendPrompt(sessionId: string, input: SendPromptInput): void;
+  promptThresholds: PromptThresholdConfiguration;
+  codexContext: CodexContextStatus;
+  promptSendStatus: PromptSendStatus;
   onDelete(sessionId: string, mode: "delete-card" | "save-close-delete"): void;
   onForgetResume(input: { hostId: string; cwd: string; sessionName: string }): void;
   onTerminate(sessionId: string): void;
   subscribeOutput(sessionId: string, handler: (data: string) => void): () => void;
 }
+
+const LARGE_DIRECT_PASTE_BYTES = 8 * 1024;
 
 interface LatestPaneState {
   sessionId: string;
@@ -47,19 +68,24 @@ interface LatestPaneState {
 }
 
 export function TerminalPane(props: Props) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const latestRef = useRef<LatestPaneState | null>(null);
   const terminalReadyRef = useRef(false);
+  const collapsedRef = useRef(props.collapsed);
   const pausedRef = useRef(false);
   const pausedOutputRef = useRef<PausedOutputBuffer>(emptyPausedOutputBuffer());
   const autoAttachSessionRef = useRef<string | null>(null);
   const lastSentSizeRef = useRef<TerminalSize | null>(null);
   const openFrameRef = useRef<number | null>(null);
   const resizeFrameRef = useRef<number | null>(null);
+  const pendingResizePassesRef = useRef(0);
   const copyStatusTimerRef = useRef<number | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const subscribeOutputRef = useRef(props.subscribeOutput);
+  const promptTitleId = useId();
   const [attached, setAttached] = useState(false);
   const [terminalReady, setTerminalReady] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -67,6 +93,17 @@ export function TerminalPane(props: Props) {
   const [confirmTerminate, setConfirmTerminate] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const [promptModalOpen, setPromptModalOpen] = useState(false);
+  const [promptText, setPromptText] = useState("");
+  const [promptPressEnter, setPromptPressEnter] = useState(true);
+  const [promptBracketedPaste, setPromptBracketedPaste] = useState(true);
+  const [promptSubmitted, setPromptSubmitted] = useState(false);
+  const [promptConfirmationOpen, setPromptConfirmationOpen] = useState(false);
+  const [specDirectory, setSpecDirectory] = useState("");
+  const [specFilename, setSpecFilename] = useState("");
+  const [referenceInstruction, setReferenceInstruction] = useState("");
+  const [promptAdvancedOpen, setPromptAdvancedOpen] = useState(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
   latestRef.current = {
     sessionId: props.session.id,
@@ -83,6 +120,10 @@ export function TerminalPane(props: Props) {
     subscribeOutputRef.current = props.subscribeOutput;
   }, [props.subscribeOutput]);
 
+  useEffect(() => {
+    collapsedRef.current = props.collapsed;
+  }, [props.collapsed]);
+
   const resetPausedOutput = useCallback(() => {
     const empty = emptyPausedOutputBuffer();
     pausedOutputRef.current = empty;
@@ -98,10 +139,16 @@ export function TerminalPane(props: Props) {
   const fitTerminal = useCallback((): TerminalSize | null => {
     const terminal = terminalRef.current;
     const fitAddon = fitAddonRef.current;
+    const container = containerRef.current;
     if (!terminal || !fitAddon) return null;
+    if (!container) return null;
+
+    const rect = container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
 
     try {
       fitAddon.fit();
+      terminal.refresh(0, Math.max(0, terminal.rows - 1));
       return readTerminalSize();
     } catch {
       return null;
@@ -111,6 +158,18 @@ export function TerminalPane(props: Props) {
   const currentTerminalSize = useCallback((): TerminalSize => {
     return terminalSizeOrDefault(fitTerminal() ?? readTerminalSize());
   }, [fitTerminal, readTerminalSize]);
+
+  const isTerminalAtLatest = useCallback((): boolean => {
+    const terminal = terminalRef.current;
+    if (!terminal) return true;
+    const buffer = terminal.buffer.active;
+    return buffer.viewportY >= buffer.baseY - 1;
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    terminalRef.current?.scrollToBottom();
+    setShowJumpToLatest(false);
+  }, []);
 
   const setAttachedState = useCallback((nextAttached: boolean) => {
     if (latestRef.current) latestRef.current.attached = nextAttached;
@@ -126,12 +185,25 @@ export function TerminalPane(props: Props) {
     latest.onResize(latest.sessionId, size);
   }, [fitTerminal]);
 
-  const scheduleResize = useCallback(() => {
-    if (!terminalReadyRef.current || resizeFrameRef.current !== null) return;
-    resizeFrameRef.current = window.requestAnimationFrame(() => {
+  const scheduleResize = useCallback((passes = 2) => {
+    if (!terminalReadyRef.current) return;
+    pendingResizePassesRef.current = Math.max(pendingResizePassesRef.current, passes);
+    if (resizeFrameRef.current !== null) return;
+
+    const runResizePass = () => {
       resizeFrameRef.current = null;
+      if (collapsedRef.current) {
+        pendingResizePassesRef.current = 0;
+        return;
+      }
       sendResizeIfChanged();
-    });
+      pendingResizePassesRef.current -= 1;
+      if (pendingResizePassesRef.current > 0) {
+        resizeFrameRef.current = window.requestAnimationFrame(runResizePass);
+      }
+    };
+
+    resizeFrameRef.current = window.requestAnimationFrame(runResizePass);
   }, [sendResizeIfChanged]);
 
   const attachPane = useCallback(() => {
@@ -157,7 +229,10 @@ export function TerminalPane(props: Props) {
   const resumeOutput = useCallback(() => {
     const buffered = pausedOutputRef.current;
     if (buffered.chunks.length > 0) {
-      terminalRef.current?.write(buffered.chunks.join(""));
+      terminalRef.current?.write(buffered.chunks.join(""), () => {
+        terminalRef.current?.scrollToBottom();
+        setShowJumpToLatest(false);
+      });
     }
     resetPausedOutput();
     setPaused(false);
@@ -186,9 +261,74 @@ export function TerminalPane(props: Props) {
     }
   }, [props.session, setTemporaryCopyStatus]);
 
+  const initializeSpecificationFields = useCallback((text: string) => {
+    const thresholds = normalizePromptThresholds(props.promptThresholds);
+    const filename = defaultSpecificationFilename(new Date(), text, thresholds.preferredSpecificationExtension);
+    const relativePath = joinProjectRelativePath(thresholds.defaultSpecificationDirectory, filename);
+    setSpecDirectory(thresholds.defaultSpecificationDirectory);
+    setSpecFilename(filename);
+    setReferenceInstruction(buildReferencePrompt(relativePath));
+    setPromptAdvancedOpen(false);
+  }, [props.promptThresholds]);
+
+  const openPromptModal = useCallback((initialText = "") => {
+    setPromptText(initialText);
+    setPromptPressEnter(true);
+    setPromptBracketedPaste(true);
+    setPromptSubmitted(false);
+    setPromptConfirmationOpen(false);
+    initializeSpecificationFields(initialText);
+    setPromptModalOpen(true);
+  }, [initializeSpecificationFields]);
+
+  const promptSending = props.promptSendStatus.state === "sending";
+
+  const closePromptModal = useCallback(() => {
+    if (promptSending) return;
+    setPromptModalOpen(false);
+    setPromptText("");
+    setPromptSubmitted(false);
+    setPromptConfirmationOpen(false);
+  }, [promptSending]);
+
+  const sendPromptFull = useCallback((confirmed = false) => {
+    if (promptSending || promptText.trim().length === 0) return;
+    const thresholds = normalizePromptThresholds(props.promptThresholds);
+    const metrics = promptMetrics(promptText);
+    const risk = evaluatePromptRisk(metrics, thresholds, props.codexContext);
+    if (!confirmed && risk.confirmationRequired) {
+      setPromptConfirmationOpen(true);
+      return;
+    }
+    props.onSendPrompt(props.session.id, {
+      data: promptText,
+      pressEnter: promptPressEnter,
+      bracketedPaste: promptBracketedPaste
+    });
+    setPromptSubmitted(true);
+    setPromptConfirmationOpen(false);
+  }, [promptBracketedPaste, promptPressEnter, promptSending, promptText, props]);
+
+  const sendPromptReference = useCallback(() => {
+    if (promptSending || promptText.trim().length === 0) return;
+    props.onSendPrompt(props.session.id, {
+      data: promptText,
+      pressEnter: promptPressEnter,
+      bracketedPaste: promptBracketedPaste,
+      saveToProject: {
+        destinationDirectory: specDirectory,
+        filename: specFilename,
+        referenceInstruction
+      }
+    });
+    setPromptSubmitted(true);
+    setPromptConfirmationOpen(false);
+  }, [promptBracketedPaste, promptPressEnter, promptSending, promptText, props, referenceInstruction, specDirectory, specFilename]);
+
   useEffect(() => {
     if (!containerRef.current || terminalRef.current) return;
     const container = containerRef.current;
+    const shell = shellRef.current;
     terminalReadyRef.current = false;
     setTerminalReady(false);
     const terminal = new Terminal({
@@ -202,8 +342,8 @@ export function TerminalPane(props: Props) {
       smoothScrollDuration: 0,
       scrollOnUserInput: true,
       theme: {
-        background: "#0b1020",
-        foreground: "#d8e2ff"
+        background: "#111827",
+        foreground: "#e5e7eb"
       },
       allowProposedApi: false
     });
@@ -229,16 +369,29 @@ export function TerminalPane(props: Props) {
       if (!latest || !latest.connected || !latest.attached || !latest.focused || latest.status === "exited") return;
       latest.onInput(latest.sessionId, data);
     });
+    const scrollDisposable = terminal.onScroll(() => {
+      setShowJumpToLatest(!isTerminalAtLatest());
+    });
 
     const focusListener = () => {
       latestRef.current?.onFocus();
     };
     container.addEventListener("focusin", focusListener);
 
+    const pasteListener = (event: ClipboardEvent) => {
+      const pasted = event.clipboardData?.getData("text/plain") ?? "";
+      if (new TextEncoder().encode(pasted).byteLength <= LARGE_DIRECT_PASTE_BYTES) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openPromptModal(pasted);
+    };
+    container.addEventListener("paste", pasteListener, true);
+
     const resizeObserver = new ResizeObserver(() => {
-      scheduleResize();
+      scheduleResize(3);
     });
     resizeObserver.observe(container);
+    if (shell) resizeObserver.observe(shell);
 
     return () => {
       if (openFrameRef.current !== null) {
@@ -251,7 +404,9 @@ export function TerminalPane(props: Props) {
       }
       resizeObserver.disconnect();
       dataDisposable.dispose();
+      scrollDisposable.dispose();
       container.removeEventListener("focusin", focusListener);
+      container.removeEventListener("paste", pasteListener, true);
       fitAddon.dispose();
       terminal.dispose();
       terminalRef.current = null;
@@ -262,11 +417,30 @@ export function TerminalPane(props: Props) {
         copyStatusTimerRef.current = null;
       }
     };
-  }, [fitTerminal, scheduleResize]);
+  }, [fitTerminal, isTerminalAtLatest, openPromptModal, scheduleResize]);
 
   useLayoutEffect(() => {
-    scheduleResize();
-  }, [props.fullscreen, scheduleResize, terminalReady]);
+    if (props.collapsed) return;
+    scheduleResize(3);
+  }, [props.collapsed, props.fullscreen, props.layoutVersion, scheduleResize, terminalReady]);
+
+  useEffect(() => {
+    if (!promptModalOpen) return;
+    window.setTimeout(() => promptTextareaRef.current?.focus(), 0);
+  }, [promptModalOpen]);
+
+  useEffect(() => {
+    if (!promptModalOpen) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || promptSending) return;
+      event.preventDefault();
+      closePromptModal();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closePromptModal, promptModalOpen, promptSending]);
 
   useEffect(() => {
     if (props.fullscreen && terminalReady) terminalRef.current?.focus();
@@ -280,6 +454,11 @@ export function TerminalPane(props: Props) {
     setConfirmTerminate(false);
     setConfirmDelete(false);
     setCopyStatus("idle");
+    setPromptModalOpen(false);
+    setPromptText("");
+    setPromptSubmitted(false);
+    setPromptConfirmationOpen(false);
+    setShowJumpToLatest(false);
     resetPausedOutput();
   }, [props.session.id, resetPausedOutput, setAttachedState]);
 
@@ -319,9 +498,19 @@ export function TerminalPane(props: Props) {
         return;
       }
 
-      terminalRef.current?.write(data);
+      const terminal = terminalRef.current;
+      if (!terminal) return;
+      const wasAtLatest = isTerminalAtLatest();
+      terminal.write(data, () => {
+        if (wasAtLatest) {
+          terminal.scrollToBottom();
+          setShowJumpToLatest(false);
+        } else {
+          setShowJumpToLatest(true);
+        }
+      });
     });
-  }, [props.session.id]);
+  }, [isTerminalAtLatest, props.session.id]);
 
   const handlePaneMouseDown = (event: MouseEvent<HTMLElement>) => {
     props.onFocus();
@@ -355,19 +544,32 @@ export function TerminalPane(props: Props) {
   };
 
   const isSavingResume = props.session.status === "saving-resume";
-  const isSshCodexSession = props.session.adapter === "ssh-tmux-codex";
   const isRunning = ["connecting", "connected", "saving-resume"].includes(props.session.status);
   const saveCloseFailed = props.session.resumeStatus === "not-captured" && Boolean(props.session.errorMessage?.includes("Codex did not exit"));
   const attachDisabled = attached
     ? !props.connected
     : !terminalReady || !canAttachSession(props.session.status, props.connected);
   const terminateDisabled = !canTerminateSession(props.session.status);
+  const saveCloseVisible = shouldShowSaveAndClose(props.session);
+  const saveCloseDisabled = !canRequestSaveAndClose(props.session, props.connected);
+  const sendPromptDisabled = !canSendPrompt(props.session, props.connected, attached) || promptSending;
   const paneTitleId = `terminal-title-${props.session.id}`;
+  const terminalHostId = `terminal-host-${props.session.id}`;
   const terminalLabel = `Terminal output for ${props.session.name}`;
-  const cardClass = ["terminal-card", props.focused ? "focused" : "", props.fullscreen ? "fullscreen" : ""].join(" ");
+  const cardClass = ["terminal-card", props.focused ? "focused" : "", props.fullscreen ? "fullscreen" : "", props.collapsed ? "collapsed" : ""].join(" ");
   const localStatus = props.connected ? (attached ? "attached" : "detached") : "offline";
-  const attachActionLabel = attached && isSshCodexSession ? "Save & close" : attached ? "Detach" : "Attach";
-  const attachAction = attached && isSshCodexSession ? saveAndClosePane : attached ? detachPane : attachPane;
+  const attachActionLabel = attached ? "Detach" : "Attach";
+  const attachAction = attached ? detachPane : attachPane;
+  const saveCloseHelp = "Sends /quit to Codex, saves resume memory, and closes the session.";
+  const sendPromptHelp = !props.connected
+    ? "Socket is disconnected."
+    : !attached && canAttachSession(props.session.status, props.connected)
+      ? "Attach this session before sending a prompt."
+      : props.session.status === "exited" || props.session.status === "deleted"
+        ? "Session is not running."
+        : props.session.status === "error"
+          ? "Session is in an error state and cannot accept input."
+          : "Send a large prompt safely through chunked terminal input.";
   const destructiveLabel = saveCloseFailed ? "Force kill" : "Kill";
   const confirmDestructiveLabel = saveCloseFailed ? "Confirm force kill" : "Confirm kill";
   const copyStatusMessage = copyStatus === "copied"
@@ -375,10 +577,34 @@ export function TerminalPane(props: Props) {
     : copyStatus === "failed"
       ? "Copy failed; clipboard permission was not available"
       : null;
+  const safePromptThresholds = normalizePromptThresholds(props.promptThresholds);
+  const currentPromptMetrics = promptMetrics(promptText);
+  const promptRisk = evaluatePromptRisk(currentPromptMetrics, safePromptThresholds, props.codexContext);
+  const promptDestinationRelativePath = joinProjectRelativePath(specDirectory || safePromptThresholds.defaultSpecificationDirectory, specFilename || "specification.md");
+  const promptDestinationPath = props.session.adapter === "local-tmux-codex"
+    ? `${props.session.cwd.replace(/\/+$/g, "")}/${promptDestinationRelativePath}`
+    : promptDestinationRelativePath;
+  const saveReferenceDisabled = promptSending
+    || currentPromptMetrics.bytes === 0
+    || props.session.adapter !== "local-tmux-codex"
+    || specDirectory.trim().length === 0
+    || specFilename.trim().length === 0
+    || referenceInstruction.trim().length === 0;
 
   const pausedSummary = pausedOutput.chunks.length > 0
     ? `${pausedOutput.chunks.length} buffered${pausedOutput.droppedChunks > 0 ? `, ${pausedOutput.droppedChunks} dropped` : ""}`
     : "no buffered output";
+  const promptProgressText = !promptSubmitted
+    ? null
+    : props.promptSendStatus.state === "sending"
+    ? `Sending... ${props.promptSendStatus.sentBytes} / ${props.promptSendStatus.totalBytes} bytes`
+    : props.promptSendStatus.state === "success"
+      ? props.promptSendStatus.savedSpecification
+        ? `Specification saved to ${props.promptSendStatus.savedSpecification.relativePath}; reference prompt sent.`
+        : "Prompt sent."
+      : props.promptSendStatus.state === "error"
+        ? props.promptSendStatus.message
+        : null;
 
   return (
     <section
@@ -391,8 +617,13 @@ export function TerminalPane(props: Props) {
     >
       <header className="terminal-card-header">
         <div className="terminal-title-block">
-          <strong id={paneTitleId}>{props.session.name}</strong>
-          <span className="terminal-subtitle">{props.session.hostLabel}</span>
+          <div className="terminal-identity-row">
+            <span className="session-icon" aria-hidden="true" />
+            <div className="terminal-name-block">
+              <strong id={paneTitleId} title={props.session.name}>{props.session.name}</strong>
+              <span className="terminal-subtitle" title={props.session.hostLabel}>{props.session.hostLabel}</span>
+            </div>
+          </div>
           <dl className="terminal-meta" aria-label={`Session details for ${props.session.name}`}>
             <div>
               <dt>CWD</dt>
@@ -418,11 +649,32 @@ export function TerminalPane(props: Props) {
           {props.session.startedWithResume ? <span className="status status-resume">Resumed</span> : null}
           <button
             type="button"
+            className={attached ? "primary-action" : undefined}
             onClick={attachAction}
             disabled={attachDisabled || isSavingResume}
             aria-label={`${attachActionLabel} ${props.session.name}`}
           >
             {attachActionLabel}
+          </button>
+          {saveCloseVisible ? (
+            <button
+              type="button"
+              onClick={saveAndClosePane}
+              disabled={saveCloseDisabled}
+              title={saveCloseHelp}
+              aria-label={`Save & close ${props.session.name}. ${saveCloseHelp}`}
+            >
+              Save & close
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => openPromptModal()}
+            disabled={sendPromptDisabled}
+            title={sendPromptHelp}
+            aria-label={`Send prompt to ${props.session.name}. ${sendPromptHelp}`}
+          >
+            Send prompt
           </button>
           <button
             type="button"
@@ -431,6 +683,15 @@ export function TerminalPane(props: Props) {
             aria-label={`${paused ? "Resume" : "Pause"} rendering for ${props.session.name}`}
           >
             {paused ? "Resume" : "Pause"}
+          </button>
+          <button
+            type="button"
+            onClick={props.onToggleCollapsed}
+            aria-expanded={!props.collapsed}
+            aria-controls={terminalHostId}
+            aria-label={`${props.collapsed ? "Expand" : "Collapse"} terminal viewport for ${props.session.name}`}
+          >
+            {props.collapsed ? "Expand" : "Collapse"}
           </button>
           <button
             type="button"
@@ -515,7 +776,7 @@ export function TerminalPane(props: Props) {
               </>
             ) : (
               <>
-                <span>Delete this session card from codex-mux?</span>
+                <span>Delete this session card from Promptopus?</span>
                 <button type="button" onClick={() => deleteCard("delete-card")}>Delete</button>
                 <button type="button" onClick={() => setConfirmDelete(false)}>Cancel</button>
               </>
@@ -523,7 +784,183 @@ export function TerminalPane(props: Props) {
           </div>
         ) : null}
       </div>
-      <div className="terminal-host" ref={containerRef} role="application" aria-label={terminalLabel} />
+      {promptModalOpen ? (
+        <div className="prompt-modal-backdrop" role="presentation">
+          <section
+            className="prompt-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={promptTitleId}
+          >
+            <header className="prompt-modal-header">
+              <h2 id={promptTitleId}>Send prompt</h2>
+              <button type="button" onClick={closePromptModal} disabled={promptSending} aria-label="Close Send prompt">
+                Close
+              </button>
+            </header>
+            <label className="prompt-textarea-label">
+              <span>Prompt</span>
+              <textarea
+                ref={promptTextareaRef}
+                value={promptText}
+                onChange={(event) => setPromptText(event.target.value)}
+                className="prompt-textarea"
+                disabled={promptSending}
+              />
+            </label>
+            <div className="prompt-counts" aria-label="Prompt size">
+              <span>{currentPromptMetrics.characters} characters</span>
+              <span>{currentPromptMetrics.bytes} bytes</span>
+              <span>{currentPromptMetrics.lines} lines</span>
+              <span>Estimated tokens: ~{currentPromptMetrics.estimatedTokens.toLocaleString()}</span>
+            </div>
+            <div className="prompt-context-status" role="status">
+              {props.codexContext.state === "available" && props.codexContext.remainingTokens && props.codexContext.contextWindowTokens
+                ? `Context: approximately ${props.codexContext.remainingTokens.toLocaleString()} of ${props.codexContext.contextWindowTokens.toLocaleString()} tokens remaining`
+                : props.codexContext.message}
+            </div>
+            {promptRisk.warnings.length > 0 ? (
+              <div className="prompt-warnings" role="status" aria-label="Prompt size and context warnings" tabIndex={0}>
+                {promptRisk.warnings.map((warning, index) => (
+                  <div key={`${warning.severity}-${index}`} className={`prompt-warning prompt-warning-${warning.severity}`}>
+                    <strong>{warning.severity}</strong>
+                    <span>{warning.message}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <div className="prompt-options">
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={promptBracketedPaste}
+                  onChange={(event) => setPromptBracketedPaste(event.target.checked)}
+                  disabled={promptSending}
+                />
+                <span>Use bracketed paste</span>
+              </label>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={promptPressEnter}
+                  onChange={(event) => setPromptPressEnter(event.target.checked)}
+                  disabled={promptSending}
+                />
+                <span>Press Enter after sending</span>
+              </label>
+            </div>
+            <details
+              className="prompt-advanced"
+              open={promptAdvancedOpen}
+              onToggle={(event) => setPromptAdvancedOpen(event.currentTarget.open)}
+            >
+              <summary>Save to project options</summary>
+              <p>
+                Save the full prompt in the selected local project and send Codex a shorter reference prompt.
+                {props.session.adapter !== "local-tmux-codex" ? " This option is available for local Mac project sessions." : ""}
+              </p>
+              <label>
+                <span>Destination directory</span>
+                <input
+                  type="text"
+                  value={specDirectory}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setSpecDirectory(next);
+                    setReferenceInstruction(buildReferencePrompt(joinProjectRelativePath(next, specFilename || "specification.md")));
+                  }}
+                  disabled={promptSending}
+                />
+              </label>
+              <label>
+                <span>Filename</span>
+                <input
+                  type="text"
+                  value={specFilename}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setSpecFilename(next);
+                    setReferenceInstruction(buildReferencePrompt(joinProjectRelativePath(specDirectory, next || "specification.md")));
+                  }}
+                  disabled={promptSending}
+                />
+              </label>
+              <label>
+                <span>Reference instruction</span>
+                <textarea
+                  value={referenceInstruction}
+                  onChange={(event) => setReferenceInstruction(event.target.value)}
+                  className="prompt-reference-textarea"
+                  disabled={promptSending}
+                />
+              </label>
+              <div className="prompt-destination" aria-label="Resolved specification destination">
+                Destination: <code>{promptDestinationPath}</code>
+              </div>
+            </details>
+            {promptConfirmationOpen ? (
+              <section className="prompt-confirmation" role="alertdialog" aria-label="Confirm large prompt send" tabIndex={0}>
+                <h3>Confirm large prompt</h3>
+                <dl>
+                  <div><dt>Estimated tokens</dt><dd>~{currentPromptMetrics.estimatedTokens.toLocaleString()}</dd></div>
+                  <div><dt>Size</dt><dd>{currentPromptMetrics.characters} characters, {currentPromptMetrics.bytes} bytes, {currentPromptMetrics.lines} lines</dd></div>
+                  <div><dt>Context</dt><dd>{props.codexContext.message}</dd></div>
+                  <div><dt>Thresholds</dt><dd>{safePromptThresholds.advisoryTokenThreshold.toLocaleString()} advisory, {safePromptThresholds.strongWarningTokenThreshold.toLocaleString()} warning, {safePromptThresholds.confirmationRequiredTokenThreshold.toLocaleString()} confirmation tokens</dd></div>
+                  <div><dt>Delivery</dt><dd>{promptBracketedPaste ? "Bracketed paste enabled" : "Bracketed paste disabled"}; {promptPressEnter ? "Enter will be sent" : "Enter will not be sent"}</dd></div>
+                </dl>
+              </section>
+            ) : null}
+            {promptProgressText ? (
+              <div
+                className={`prompt-result ${props.promptSendStatus.state === "error" ? "error" : props.promptSendStatus.state === "success" ? "success" : ""}`}
+                role={props.promptSendStatus.state === "error" ? "alert" : "status"}
+              >
+                {promptProgressText}
+              </div>
+            ) : null}
+            <footer className="prompt-modal-actions">
+              {promptConfirmationOpen ? (
+                <>
+                  <button type="button" onClick={() => sendPromptFull(true)} disabled={promptSending || currentPromptMetrics.bytes === 0}>
+                    {promptSending ? "Sending..." : "Send full prompt"}
+                  </button>
+                  <button type="button" onClick={sendPromptReference} disabled={saveReferenceDisabled}>
+                    Save to project and send reference
+                  </button>
+                  <button type="button" onClick={() => setPromptConfirmationOpen(false)} disabled={promptSending}>
+                    Return to edit
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" onClick={() => sendPromptFull(false)} disabled={promptSending || currentPromptMetrics.bytes === 0}>
+                    {promptSending ? "Sending..." : "Send"}
+                  </button>
+                  <button type="button" onClick={sendPromptReference} disabled={saveReferenceDisabled}>
+                    Save to project and send reference
+                  </button>
+                </>
+              )}
+              <button type="button" onClick={closePromptModal} disabled={promptSending}>
+                Cancel
+              </button>
+            </footer>
+          </section>
+        </div>
+      ) : null}
+      <div className="terminal-shell" ref={shellRef} aria-hidden={props.collapsed ? "true" : undefined}>
+        <div id={terminalHostId} className="terminal-host" ref={containerRef} role="application" aria-label={terminalLabel} />
+        {showJumpToLatest && !props.collapsed ? (
+          <button
+            type="button"
+            className="jump-to-latest"
+            onClick={jumpToLatest}
+            aria-label={`Jump to latest output for ${props.session.name}`}
+          >
+            Jump to latest
+          </button>
+        ) : null}
+      </div>
     </section>
   );
 }

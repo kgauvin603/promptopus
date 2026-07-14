@@ -63,7 +63,23 @@ const EnvSchema = z.object({
   CODEX_MUX_MAX_SESSIONS_PER_HOST: z.coerce.number().int().min(1).max(50).default(4),
   CODEX_MUX_IDLE_TIMEOUT_MS: z.coerce.number().int().min(0).max(86_400_000).default(7_200_000),
   CODEX_MUX_SAVE_CLOSE_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
-  CODEX_MUX_MAX_INPUT_BYTES: z.coerce.number().int().min(1).max(1_048_576).default(16_384)
+  CODEX_MUX_MAX_INPUT_BYTES: z.coerce.number().int().min(1).max(1_048_576).default(16_384),
+  CODEX_MUX_MAX_PROMPT_PASTE_BYTES: z.coerce.number().int().min(1_024).max(1_048_576).default(200 * 1024),
+  CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES: z.coerce.number().int().min(256).max(16_384).default(4_096),
+  CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS: z.coerce.number().int().min(0).max(100).default(10),
+  CODEX_MUX_PROMPT_ADVISORY_TOKENS: z.coerce.number().int().min(1).max(1_000_000).default(8_000),
+  CODEX_MUX_PROMPT_STRONG_WARNING_TOKENS: z.coerce.number().int().min(1).max(1_000_000).default(16_000),
+  CODEX_MUX_PROMPT_CONFIRMATION_TOKENS: z.coerce.number().int().min(1).max(1_000_000).default(32_000),
+  CODEX_MUX_PROMPT_CONTEXT_WARNING_PERCENT: z.coerce.number().min(1).max(100).default(20),
+  CODEX_MUX_PROMPT_CONTEXT_CRITICAL_PERCENT: z.coerce.number().min(1).max(100).default(50),
+  CODEX_MUX_PROMPT_REQUIRE_CONFIRMATION: z.enum(["true", "false"]).default("true"),
+  CODEX_MUX_PROMPT_SPEC_DIRECTORY: z.string().min(1).max(120).default(".codex/specifications"),
+  CODEX_MUX_PROMPT_SPEC_EXTENSION: z.string().regex(/^[A-Za-z0-9]{1,12}$/).default("md"),
+  CODEX_MUX_CODEX_TUI_ANIMATIONS: z.enum(["false", "true", "inherit"]).default("false"),
+  CODEX_MUX_CODEX_TUI_PET: z.string().regex(/^(?:inherit|[A-Za-z0-9_.:-]{1,64})$/).default("disabled"),
+  PROMPTOPUS_TERMINAL_HEIGHT: cssLengthSchema().default("60vh"),
+  PROMPTOPUS_TERMINAL_MAX_HEIGHT: cssLengthSchema().default("760px"),
+  PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS: z.enum(["true", "false"]).default("true")
 });
 
 export type AppEnv = z.infer<typeof EnvSchema> & {
@@ -71,6 +87,7 @@ export type AppEnv = z.infer<typeof EnvSchema> & {
   allowNonLoopbackBind: boolean;
   enableAppServer: boolean;
   enableMockHost: boolean;
+  collapseInactiveSessions: boolean;
   localProjectRoots: string[];
   repoRoot: string;
 };
@@ -94,9 +111,21 @@ export function loadEnv(): AppEnv {
     allowNonLoopbackBind,
     enableAppServer: parsed.CODEX_MUX_ENABLE_APP_SERVER === "true",
     enableMockHost: parsed.CODEX_MUX_ENABLE_MOCK_HOST === "true",
+    collapseInactiveSessions: parsed.PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS === "true",
     localProjectRoots: parseLocalProjectRoots(parsed.CODEX_MUX_LOCAL_PROJECT_ROOTS),
     repoRoot
   };
+}
+
+function cssLengthSchema() {
+  return z.string()
+    .trim()
+    .min(2)
+    .max(40)
+    .regex(
+      /^(?:\d{1,4}(?:\.\d{1,2})?(?:px|rem|vh|dvh|%)|clamp\([0-9A-Za-z., %+\-]+\))$/,
+      "must be a safe CSS length such as 60vh, 760px, 36rem, or clamp(320px, 60vh, 760px)"
+    );
 }
 
 function defaultLocalProjectRoots(): string {

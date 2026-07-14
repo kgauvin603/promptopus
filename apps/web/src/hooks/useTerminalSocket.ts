@@ -2,21 +2,41 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   isTerminalSize,
   type ClientToServerMessage,
+  type CodexContextStatus,
   type CodexResumeMemory,
   type HostDiagnosticResult,
   type HostSummary,
+  type LocalProjectSummary,
+  type PromptThresholdConfiguration,
+  type SavedSpecificationSummary,
   type ServerToClientMessage,
   type SessionSummary,
+  type SshKeySummary,
+  type TerminalLayoutConfiguration,
   type TerminalSize
 } from "@codex-mux/shared/protocol";
+import { fetchHosts, fetchLocalProjects, fetchResumeMemory, fetchSshKeys, RestApiError } from "../api/client.js";
+import { DEFAULT_CODEX_CONTEXT_STATUS, DEFAULT_PROMPT_THRESHOLDS } from "../prompt/promptSafety.js";
 
 type OutputHandler = (data: string) => void;
-export type ConnectionState = "idle" | "connecting" | "connected" | "disconnected" | "error";
+export type ConnectionState = "idle" | "connecting" | "connected" | "reconnecting" | "auth-failed" | "backend-unavailable" | "disconnected";
+export type PromptSendStatus =
+  | { state: "idle" }
+  | { state: "sending"; sentBytes: number; totalBytes: number }
+  | { state: "success"; message: string; sentBytes: number; totalBytes: number; savedSpecification?: SavedSpecificationSummary }
+  | { state: "error"; message: string; sentBytes: number; totalBytes: number; savedSpecification?: SavedSpecificationSummary };
 
 const INITIAL_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5_000;
 const DEFAULT_MAX_LIVE_SESSIONS = 6;
+export const DEFAULT_TERMINAL_LAYOUT: TerminalLayoutConfiguration = {
+  terminalHeight: "60vh",
+  terminalMaxHeight: "760px",
+  collapseInactiveSessions: true
+};
 export const RECONNECTING_ERROR = "WebSocket disconnected; retrying...";
+export const SOCKET_AUTH_FAILED_MESSAGE = "Socket authentication failed. Lock/unlock with the current owner token.";
+export const SOCKET_BACKEND_UNAVAILABLE_MESSAGE = "Terminal socket unavailable. Backend may be restarting.";
 
 export interface CreateSessionInput {
   hostId: string;
@@ -28,6 +48,17 @@ export interface CreateSessionInput {
 export interface CreateSessionOptions {
   skipPreflight?: boolean;
   resumeMode?: "auto" | "fresh";
+}
+
+export interface SendPromptInput {
+  data: string;
+  pressEnter: boolean;
+  bracketedPaste: boolean;
+  saveToProject?: {
+    destinationDirectory: string;
+    filename: string;
+    referenceInstruction: string;
+  };
 }
 
 export interface PreflightFailure {
@@ -43,16 +74,28 @@ export function useTerminalSocket(token: string | null) {
   const outputHandlers = useRef(new Map<string, Set<OutputHandler>>());
   const outputBacklog = useRef(new Map<string, string[]>());
   const pendingCreates = useRef(new Map<string, CreateSessionInput>());
+  const pendingPromptSessions = useRef(new Map<string, string>());
   const previousToken = useRef<string | null>(null);
+  const authFailedRef = useRef(false);
   const [connected, setConnected] = useState(false);
   const [connectionState, setConnectionState] = useState<ConnectionState>("idle");
   const [hosts, setHosts] = useState<HostSummary[]>([]);
+  const [sshKeys, setSshKeys] = useState<SshKeySummary[]>([]);
+  const [localProjects, setLocalProjects] = useState<LocalProjectSummary[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [resumeMemory, setResumeMemory] = useState<CodexResumeMemory[]>([]);
   const [maxLiveSessions, setMaxLiveSessions] = useState(DEFAULT_MAX_LIVE_SESSIONS);
+  const [terminalLayout, setTerminalLayout] = useState<TerminalLayoutConfiguration>(DEFAULT_TERMINAL_LAYOUT);
+  const [promptThresholds, setPromptThresholds] = useState<PromptThresholdConfiguration>(DEFAULT_PROMPT_THRESHOLDS);
+  const [codexContext, setCodexContext] = useState<CodexContextStatus>(DEFAULT_CODEX_CONTEXT_STATUS);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupLoading, setSetupLoading] = useState(false);
   const [preflightFailure, setPreflightFailure] = useState<PreflightFailure | null>(null);
+  const [promptSendStatuses, setPromptSendStatuses] = useState<Record<string, PromptSendStatus>>({});
   const [connectionAttempt, setConnectionAttempt] = useState(0);
+  const [setupAttempt, setSetupAttempt] = useState(0);
+  const setupToken = useRef<string | null>(null);
 
   const upsertSession = useCallback((session: SessionSummary) => {
     setSessions((current) => {
@@ -78,19 +121,97 @@ export function useTerminalSocket(token: string | null) {
 
   useEffect(() => {
     if (!token) {
+      setupToken.current = null;
+      authFailedRef.current = false;
+      setHosts([]);
+      setSshKeys([]);
+      setLocalProjects([]);
+      setResumeMemory([]);
+      setSetupError(null);
+      setSetupLoading(false);
+      return;
+    }
+
+    const activeToken = token;
+    const tokenChanged = setupToken.current !== activeToken;
+    setupToken.current = activeToken;
+    if (tokenChanged) {
+      authFailedRef.current = false;
+      setHosts([]);
+      setSshKeys([]);
+      setLocalProjects([]);
+      setResumeMemory([]);
+    }
+
+    let cancelled = false;
+    setSetupLoading(true);
+    setSetupError(null);
+
+    void (async () => {
+      try {
+        const nextHosts = await fetchHosts(activeToken);
+        if (cancelled) return;
+        setHosts(nextHosts);
+
+        const [keysResult, projectsResult, memoryResult] = await Promise.allSettled([
+          fetchSshKeys(activeToken),
+          fetchLocalProjects(activeToken),
+          fetchResumeMemory(activeToken)
+        ]);
+        if (cancelled) return;
+
+        const errors: string[] = [];
+        if (keysResult.status === "fulfilled") setSshKeys(keysResult.value);
+        else errors.push(`REST /api/ssh-keys failed: ${errorMessage(keysResult.reason)}`);
+
+        if (projectsResult.status === "fulfilled") setLocalProjects(projectsResult.value);
+        else if (!(projectsResult.reason instanceof RestApiError && projectsResult.reason.status === 404)) {
+          errors.push(`REST /api/local-projects failed: ${errorMessage(projectsResult.reason)}`);
+        }
+
+        if (memoryResult.status === "fulfilled") setResumeMemory(memoryResult.value);
+        else if (!(memoryResult.reason instanceof RestApiError && memoryResult.reason.status === 404)) {
+          errors.push(`REST /api/resume-memory failed: ${errorMessage(memoryResult.reason)}`);
+        }
+
+        setSetupError(errors.length > 0 ? errors.join(" ") : null);
+      } catch (error) {
+        if (cancelled) return;
+        const message = `REST /api/hosts failed: ${errorMessage(error)}`;
+        setSetupError(message);
+        if (error instanceof RestApiError && error.status === 401) {
+          authFailedRef.current = true;
+          setConnected(false);
+          setConnectionState("auth-failed");
+          setLastError(SOCKET_AUTH_FAILED_MESSAGE);
+        }
+      } finally {
+        if (!cancelled) setSetupLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [setupAttempt, token]);
+
+  useEffect(() => {
+    if (!token) {
       previousToken.current = null;
       wsRef.current = null;
       attachedSessionIds.current.clear();
       outputBacklog.current.clear();
       pendingCreates.current.clear();
+      pendingPromptSessions.current.clear();
       setConnected(false);
       setConnectionState("idle");
-      setHosts([]);
       setSessions([]);
-      setResumeMemory([]);
       setMaxLiveSessions(DEFAULT_MAX_LIVE_SESSIONS);
+      setPromptThresholds(DEFAULT_PROMPT_THRESHOLDS);
+      setCodexContext(DEFAULT_CODEX_CONTEXT_STATUS);
       setLastError(null);
       setPreflightFailure(null);
+      setPromptSendStatuses({});
       return;
     }
 
@@ -98,17 +219,21 @@ export function useTerminalSocket(token: string | null) {
     const tokenChanged = previousToken.current !== activeToken;
     previousToken.current = activeToken;
     if (tokenChanged) {
+      authFailedRef.current = false;
       attachedSessionIds.current.clear();
       outputBacklog.current.clear();
       pendingCreates.current.clear();
-      setHosts([]);
+      pendingPromptSessions.current.clear();
       setSessions([]);
-      setResumeMemory([]);
       setMaxLiveSessions(DEFAULT_MAX_LIVE_SESSIONS);
+      setPromptThresholds(DEFAULT_PROMPT_THRESHOLDS);
+      setCodexContext(DEFAULT_CODEX_CONTEXT_STATUS);
       setPreflightFailure(null);
+      setPromptSendStatuses({});
     }
 
     let disposed = false;
+    let hadSocketError = false;
     let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     let retryTimerId: number | null = null;
 
@@ -118,9 +243,9 @@ export function useTerminalSocket(token: string | null) {
       retryTimerId = null;
     }
 
-    function scheduleReconnect() {
+    function scheduleReconnect(message = RECONNECTING_ERROR) {
       if (disposed || retryTimerId !== null) return;
-      setLastError(RECONNECTING_ERROR);
+      setLastError(message);
       const delayMs = reconnectDelayMs;
       retryTimerId = window.setTimeout(() => {
         retryTimerId = null;
@@ -146,6 +271,7 @@ export function useTerminalSocket(token: string | null) {
       ws.addEventListener("open", () => {
         if (!isCurrentSocket()) return;
         reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+        hadSocketError = false;
         setConnected(true);
         setConnectionState("connected");
         setLastError(null);
@@ -155,14 +281,20 @@ export function useTerminalSocket(token: string | null) {
         wsRef.current = null;
         attachedSessionIds.current.clear();
         setConnected(false);
-        setConnectionState("disconnected");
-        scheduleReconnect();
+        if (authFailedRef.current) {
+          setConnectionState("auth-failed");
+          scheduleReconnect(SOCKET_AUTH_FAILED_MESSAGE);
+        } else {
+          setConnectionState(hadSocketError ? "backend-unavailable" : "reconnecting");
+          scheduleReconnect(hadSocketError ? SOCKET_BACKEND_UNAVAILABLE_MESSAGE : RECONNECTING_ERROR);
+        }
       });
       ws.addEventListener("error", () => {
         if (!isCurrentSocket()) return;
+        hadSocketError = true;
         setConnected(false);
-        setConnectionState("error");
-        scheduleReconnect();
+        setConnectionState(ws.readyState === WebSocket.CONNECTING ? "backend-unavailable" : "disconnected");
+        scheduleReconnect(SOCKET_BACKEND_UNAVAILABLE_MESSAGE);
         if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
           ws.close();
         }
@@ -180,10 +312,12 @@ export function useTerminalSocket(token: string | null) {
 
         switch (message.type) {
           case "hello":
-            setHosts(message.hosts);
             setSessions(message.sessions);
             setResumeMemory(message.resumeMemory);
             setMaxLiveSessions(Number.isInteger(message.maxLiveSessions) ? message.maxLiveSessions : DEFAULT_MAX_LIVE_SESSIONS);
+            setTerminalLayout(message.terminalLayout ?? DEFAULT_TERMINAL_LAYOUT);
+            setPromptThresholds(message.promptThresholds ?? DEFAULT_PROMPT_THRESHOLDS);
+            setCodexContext(message.codexContext ?? DEFAULT_CODEX_CONTEXT_STATUS);
             break;
           case "sessionCreated":
             attachedSessionIds.current.add(message.session.id);
@@ -235,6 +369,36 @@ export function useTerminalSocket(token: string | null) {
             if (!message.ok) setLastError(message.message);
             if (message.memory) upsertResumeMemory(message.memory);
             break;
+          case "promptSendProgress":
+            setPromptSendStatuses((current) => ({
+              ...current,
+              [message.sessionId]: {
+                state: "sending",
+                sentBytes: message.sentBytes,
+                totalBytes: message.totalBytes
+              }
+            }));
+            break;
+          case "promptSendResult": {
+            pendingPromptSessions.current.delete(message.requestId);
+            setPromptSendStatuses((current) => {
+              const previous = current[message.sessionId];
+              const sentBytes = previous && "sentBytes" in previous ? previous.sentBytes : 0;
+              const totalBytes = previous && "totalBytes" in previous ? previous.totalBytes : 0;
+              return {
+                ...current,
+                [message.sessionId]: {
+                  state: message.ok ? "success" : "error",
+                  message: message.message,
+                  sentBytes: message.ok ? totalBytes : sentBytes,
+                  totalBytes,
+                  ...(message.savedSpecification ? { savedSpecification: message.savedSpecification } : {})
+                }
+              };
+            });
+            if (!message.ok) setLastError(message.message);
+            break;
+          }
           case "resumeMemoryUpdated":
             upsertResumeMemory(message.memory);
             break;
@@ -360,6 +524,44 @@ export function useTerminalSocket(token: string | null) {
     send({ type: "input", sessionId, data });
   }, [send]);
 
+  const sendPrompt = useCallback((sessionId: string, input: SendPromptInput) => {
+    const deliveredData = input.saveToProject ? input.saveToProject.referenceInstruction : input.data;
+    const totalBytes = new TextEncoder().encode(deliveredData.replace(/\r\n?/g, "\n")).byteLength;
+    const requestId = crypto.randomUUID();
+    pendingPromptSessions.current.set(requestId, sessionId);
+    setPromptSendStatuses((current) => ({
+      ...current,
+      [sessionId]: { state: "sending", sentBytes: 0, totalBytes }
+    }));
+    const sent = input.saveToProject
+      ? send({
+          type: "savePromptSpecificationAndSendReference",
+          requestId,
+          sessionId,
+          data: input.data,
+          destinationDirectory: input.saveToProject.destinationDirectory,
+          filename: input.saveToProject.filename,
+          referenceInstruction: input.saveToProject.referenceInstruction,
+          pressEnter: input.pressEnter,
+          bracketedPaste: input.bracketedPaste
+        })
+      : send({
+          type: "sendPrompt",
+          requestId,
+          sessionId,
+          data: input.data,
+          pressEnter: input.pressEnter,
+          bracketedPaste: input.bracketedPaste
+        });
+    if (!sent) {
+      pendingPromptSessions.current.delete(requestId);
+      setPromptSendStatuses((current) => ({
+        ...current,
+        [sessionId]: { state: "error", message: "WebSocket is not connected", sentBytes: 0, totalBytes }
+      }));
+    }
+  }, [send]);
+
   const resize = useCallback((sessionId: string, size: TerminalSize) => {
     if (!isTerminalSize(size)) return;
     send({ type: "resize", sessionId, size });
@@ -386,10 +588,12 @@ export function useTerminalSocket(token: string | null) {
   const reconnect = useCallback(() => {
     attachedSessionIds.current.clear();
     setLastError(null);
+    setSetupError(null);
     setPreflightFailure(null);
     setConnectionState("connecting");
     setConnected(false);
     setConnectionAttempt((attempt) => attempt + 1);
+    setSetupAttempt((attempt) => attempt + 1);
   }, []);
 
   const subscribeOutput = useCallback((sessionId: string, handler: OutputHandler) => {
@@ -411,16 +615,25 @@ export function useTerminalSocket(token: string | null) {
     connected,
     connectionState,
     hosts,
+    sshKeys,
+    localProjects,
     sessions,
     resumeMemory,
     maxLiveSessions,
+    terminalLayout,
+    promptThresholds,
+    codexContext,
     lastError,
+    setupError,
+    setupLoading,
     preflightFailure,
     reconnect,
     createSession,
     attachSession,
     detachSession,
     saveAndCloseSession,
+    sendPrompt,
+    promptSendStatuses,
     deleteSession,
     forgetResumeMemory,
     writeInput,
@@ -433,9 +646,9 @@ export function useTerminalSocket(token: string | null) {
   };
 }
 
-function terminalSocketUrl(token: string): string {
-  const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-  return `${protocol}://${window.location.host}/ws/terminal?token=${encodeURIComponent(token)}`;
+export function terminalSocketUrl(token: string, location: Pick<Location, "protocol" | "host"> = window.location): string {
+  const protocol = location.protocol === "https:" ? "wss" : "ws";
+  return `${protocol}://${location.host}/ws/terminal?token=${encodeURIComponent(token)}`;
 }
 
 function isActiveSocket(ws: WebSocket): boolean {
@@ -444,4 +657,8 @@ function isActiveSocket(ws: WebSocket): boolean {
 
 function isTransientResizeValidationError(message: Extract<ServerToClientMessage, { type: "error" }>): boolean {
   return message.code === "bad_request" && message.message === "valid terminal size is required";
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

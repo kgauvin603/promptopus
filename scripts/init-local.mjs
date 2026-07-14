@@ -44,6 +44,8 @@ if (!fs.existsSync(envPath)) {
     "CODEX_MUX_IDLE_TIMEOUT_MS=7200000",
     "CODEX_MUX_SAVE_CLOSE_TIMEOUT_MS=30000",
     "CODEX_MUX_MAX_INPUT_BYTES=16384",
+    "CODEX_MUX_CODEX_TUI_ANIMATIONS=false",
+    "CODEX_MUX_CODEX_TUI_PET=disabled",
     "NODE_ENV=development",
     ""
   ].join("\n");

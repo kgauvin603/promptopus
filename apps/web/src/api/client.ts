@@ -1,5 +1,16 @@
 import type { CodexResumeMemory, HostDiagnosticResult, HostSummary, LocalProjectSummary, SessionSummary, SshKeySummary } from "@codex-mux/shared/protocol";
 
+export class RestApiError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number
+  ) {
+    super(message);
+    this.name = "RestApiError";
+    Object.setPrototypeOf(this, RestApiError.prototype);
+  }
+}
+
 export interface HostFormPayload {
   id: string;
   label: string;
@@ -22,7 +33,7 @@ export async function fetchLocalProjects(token: string): Promise<LocalProjectSum
   const response = await fetch("/api/local-projects", {
     headers: { Authorization: `Bearer ${token}` }
   });
-  if (!response.ok) throw new Error(`Failed to fetch local projects: ${response.status}`);
+  if (!response.ok) throw await apiError(response, "Failed to fetch local projects");
   const body = (await response.json()) as { projects: LocalProjectSummary[] };
   return body.projects;
 }
@@ -31,7 +42,7 @@ export async function fetchHosts(token: string): Promise<HostSummary[]> {
   const response = await fetch("/api/hosts", {
     headers: { Authorization: `Bearer ${token}` }
   });
-  if (!response.ok) throw new Error(`Failed to fetch hosts: ${response.status}`);
+  if (!response.ok) throw await apiError(response, "Failed to fetch hosts");
   const body = (await response.json()) as { hosts: HostSummary[] };
   return body.hosts;
 }
@@ -40,9 +51,18 @@ export async function fetchSessions(token: string): Promise<SessionSummary[]> {
   const response = await fetch("/api/sessions", {
     headers: { Authorization: `Bearer ${token}` }
   });
-  if (!response.ok) throw new Error(`Failed to fetch sessions: ${response.status}`);
+  if (!response.ok) throw await apiError(response, "Failed to fetch sessions");
   const body = (await response.json()) as { sessions: SessionSummary[] };
   return body.sessions;
+}
+
+export async function fetchResumeMemory(token: string): Promise<CodexResumeMemory[]> {
+  const response = await fetch("/api/resume-memory", {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!response.ok) throw await apiError(response, "Failed to fetch resume memory");
+  const body = (await response.json()) as { memory: CodexResumeMemory[] };
+  return body.memory;
 }
 
 export async function importResumeMemory(token: string, input: {
@@ -71,7 +91,7 @@ export async function fetchSshKeys(token: string): Promise<SshKeySummary[]> {
   const response = await fetch("/api/ssh-keys", {
     headers: { Authorization: `Bearer ${token}` }
   });
-  if (!response.ok) throw new Error(`Failed to fetch SSH keys: ${response.status}`);
+  if (!response.ok) throw await apiError(response, "Failed to fetch SSH keys");
   const body = (await response.json()) as { keys: SshKeySummary[] };
   return body.keys;
 }
@@ -147,4 +167,9 @@ export async function testHost(token: string, hostId: string, cwd?: string): Pro
     cwd: body.cwd,
     checks: body.checks
   };
+}
+
+async function apiError(response: Response, fallback: string): Promise<RestApiError> {
+  const body = (await response.json().catch(() => ({}))) as { error?: string };
+  return new RestApiError(body.error ?? `${fallback}: ${response.status}`, response.status);
 }

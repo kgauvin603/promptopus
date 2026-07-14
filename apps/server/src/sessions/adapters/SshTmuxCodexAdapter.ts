@@ -2,6 +2,8 @@ import { spawn as spawnProcess, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import type { ResumeStrategy } from "@codex-mux/shared/protocol";
 import type { HostConfig } from "../../config/hostRegistry.js";
+import type { CodexTuiLaunchConfig } from "../codexTuiConfig.js";
+import { applyCodexTuiLaunchOverrides } from "../codexTuiConfig.js";
 import {
   assertSafeHostAddress,
   assertSafeSshAlias,
@@ -61,6 +63,7 @@ export interface SshTmuxOptions {
   mode: SshTmuxStartMode;
   resume?: CodexResumeLaunchInput;
   resumeArg?: string;
+  codexTui?: CodexTuiLaunchConfig;
 }
 
 interface SshTmuxArgsOptions {
@@ -71,6 +74,7 @@ interface SshTmuxArgsOptions {
   mode: SshTmuxStartMode;
   resume?: CodexResumeLaunchInput;
   resumeArg?: string;
+  codexTui?: CodexTuiLaunchConfig;
 }
 
 export type SshTmuxStartMode = "create-or-attach" | "attach-existing";
@@ -160,6 +164,7 @@ export class SshTmuxCodexProcess implements TerminalProcess {
         tmuxName,
         sshBatchMode,
         mode,
+        ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui }),
         ...(resume === undefined && resumeArg === undefined ? {} : { resume: resume ?? resumeArg })
       });
       const remoteCommand = args[args.length - 1] ?? "";
@@ -375,7 +380,7 @@ class PipedSshTerminalProcess implements RuntimeTerminalProcess {
 export function buildSshTmuxCodexArgs(options: SshTmuxArgsOptions): string[] {
   const remoteCommand = options.mode === "attach-existing"
     ? buildRemoteTmuxAttachCommand(options.tmuxName)
-    : buildRemoteTmuxCodexCommand(options.cwd, options.tmuxName, options.host.codexCommand, options.resume ?? options.resumeArg);
+    : buildRemoteTmuxCodexCommand(options.cwd, options.tmuxName, options.host.codexCommand, options.resume ?? options.resumeArg, options.codexTui);
   const args = buildSshBaseArgs({ allocateTty: true, sshBatchMode: options.sshBatchMode });
   args.push(...buildSshTargetArgs(options.host), remoteCommand);
   return args;
@@ -503,12 +508,12 @@ export function buildRemoteTmuxHasSessionCommand(tmuxName: string): string {
   return `exec tmux has-session -t ${shellQuote(safeTmuxName)}`;
 }
 
-export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codexCommand: string, resume?: CodexResumeLaunchInput): string {
+export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codexCommand: string, resume?: CodexResumeLaunchInput, codexTui?: CodexTuiLaunchConfig): string {
   // Remote command is interpreted by the remote user's login shell. Keep all variable
   // parts quoted and never accept this command shape directly from the browser.
   const normalizedCwd = normalizeRemotePath(cwd);
   const safeTmuxName = sanitizeTmuxName(tmuxName);
-  const codexArgv = parseCodexCommand(codexCommand);
+  const codexArgv = applyCodexTuiLaunchOverrides(parseCodexCommand(codexCommand), codexTui);
   const resumeLaunch = normalizeResumeLaunch(resume);
   if (resumeLaunch?.strategy === "session-id") {
     const parsed = parseSafeResumeArg(resumeLaunch.resumeArg);

@@ -28,7 +28,7 @@ test("local stop cleans stale runtime files without deleting persistent state", 
     await writeFile(paths.urlFile, "http://127.0.0.1:4321\n");
     await writeFile(paths.startedAtFile, "2026-06-18T00:00:00.000Z\n");
 
-    await runtime.stopLocal(repoRoot, { log() {} });
+    await runtime.stopLocal(repoRoot, { log() {}, portInspector: () => unoccupiedPort() });
 
     assert.equal(fs.existsSync(paths.pidFile), false);
     assert.equal(fs.existsSync(path.join(repoRoot, ".env.local")), true);
@@ -37,6 +37,72 @@ test("local stop cleans stale runtime files without deleting persistent state", 
     assert.equal(fs.existsSync(path.join(repoRoot, ".local", "ssh-keys", "fixture.key")), true);
     assert.equal(fs.existsSync(path.join(repoRoot, ".local", "state")), true);
     assert.equal(fs.existsSync(path.join(repoRoot, ".local", "audit")), true);
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("local start recognizes an existing healthy codex-mux listener", async () => {
+  const repoRoot = await createLocalRuntimeFixture("codex-mux-start-existing-test-");
+  try {
+    const paths = runtime.ensureRuntimeDirs(repoRoot);
+    const result = await runtime.startLocal(repoRoot, {
+      log() {},
+      portInspector: () => ({
+        occupied: true,
+        pid: 4242,
+        command: `${process.execPath} ${paths.serverEntry}`,
+        safeCodexMux: true
+      }),
+      fetchImpl: async (url: string) => {
+        assert.equal(url, "http://127.0.0.1:4321/healthz");
+        return responseJson({ ok: true, app: "codex-mux" });
+      }
+    });
+
+    assert.equal(result.status, "already-running");
+    assert.equal(result.pid, 4242);
+    assert.equal(fs.readFileSync(paths.pidFile, "utf8").trim(), "4242");
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("local start fails clearly when the port is occupied by an unsafe listener", async () => {
+  const repoRoot = await createLocalRuntimeFixture("codex-mux-start-eaddrinuse-test-");
+  try {
+    await assert.rejects(
+      runtime.startLocal(repoRoot, {
+        log() {},
+        portInspector: () => ({
+          occupied: true,
+          pid: 5151,
+          command: "node unrelated-server.js",
+          safeCodexMux: false
+        })
+      }),
+      /Port 4321 is already in use[\s\S]*local:start cannot safely start a second backend/
+    );
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("local restart fails clearly instead of claiming success when the port remains occupied", async () => {
+  const repoRoot = await createLocalRuntimeFixture("codex-mux-restart-eaddrinuse-test-");
+  try {
+    await assert.rejects(
+      runtime.restartLocal(repoRoot, {
+        log() {},
+        portInspector: () => ({
+          occupied: true,
+          pid: 6161,
+          command: "node unrelated-server.js",
+          safeCodexMux: false
+        })
+      }),
+      /local:restart failed because the configured port is still occupied/
+    );
   } finally {
     await rm(repoRoot, { recursive: true, force: true });
   }
@@ -151,6 +217,15 @@ function responseJson(value: unknown) {
     async json() {
       return value;
     }
+  };
+}
+
+function unoccupiedPort() {
+  return {
+    occupied: false,
+    pid: null,
+    command: "",
+    safeCodexMux: false
   };
 }
 

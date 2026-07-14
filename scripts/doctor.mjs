@@ -133,6 +133,22 @@ function localPathExtra() {
   return envValue("CODEX_MUX_LOCAL_PATH_EXTRA") ?? "";
 }
 
+function codexTuiAnimations() {
+  const value = envValue("CODEX_MUX_CODEX_TUI_ANIMATIONS") ?? "false";
+  if (!["false", "true", "inherit"].includes(value)) {
+    throw new Error("CODEX_MUX_CODEX_TUI_ANIMATIONS must be false, true, or inherit");
+  }
+  return value;
+}
+
+function codexTuiPet() {
+  const value = envValue("CODEX_MUX_CODEX_TUI_PET") ?? "disabled";
+  if (!/^(?:inherit|[A-Za-z0-9_.:-]{1,64})$/.test(value)) {
+    throw new Error("CODEX_MUX_CODEX_TUI_PET must be inherit or a safe Codex pet id");
+  }
+  return value;
+}
+
 function localSearchPaths() {
   const candidates = [
     ...localPathExtra().split(":"),
@@ -212,6 +228,11 @@ check("npm", () => command("npm"));
 check("ssh", () => command("ssh", ["-V"]), requiresSshTooling);
 check("tmux", () => localTool("tmux", ["-V"]), false);
 check("codex", () => localTool("codex", ["--version"]), false);
+check("Codex TUI defaults", () => {
+  const animations = codexTuiAnimations();
+  const pet = codexTuiPet();
+  return `animations: ${animations}; pet: ${pet}; launch overrides use Codex -c config and do not edit ~/.codex/config.toml`;
+}, false);
 check("local tmux requirement", () => {
   const localTargets = enabledLocalProjectTargets();
   if (localTargets.length === 0) return "no enabled local project targets";

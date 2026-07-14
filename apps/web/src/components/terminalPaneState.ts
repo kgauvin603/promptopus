@@ -56,6 +56,22 @@ export function canTerminateSession(status: SessionStatus): boolean {
   return status !== "exited" && status !== "stale" && status !== "deleted" && status !== "saving-resume";
 }
 
+export function isCodexSession(session: Pick<SessionSummary, "adapter">): boolean {
+  return session.adapter === "ssh-tmux-codex" || session.adapter === "local-tmux-codex";
+}
+
+export function shouldShowSaveAndClose(session: Pick<SessionSummary, "adapter" | "status">): boolean {
+  return isCodexSession(session) && session.status !== "exited" && session.status !== "deleted" && session.status !== "error";
+}
+
+export function canRequestSaveAndClose(session: Pick<SessionSummary, "adapter" | "status">, connected: boolean): boolean {
+  return connected && shouldShowSaveAndClose(session) && session.status !== "saving-resume" && session.status !== "stale";
+}
+
+export function canSendPrompt(session: Pick<SessionSummary, "status">, connected: boolean, attached: boolean): boolean {
+  return connected && attached && (session.status === "connecting" || session.status === "connected");
+}
+
 export function formatSessionTimestamp(value: string): string {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "unknown";

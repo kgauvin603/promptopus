@@ -82,6 +82,74 @@ test("max live session env defaults to six, supports overrides, and rejects inva
   }
 });
 
+test("prompt paste env defaults are bounded and support overrides", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-prompt-env-test-"));
+
+  try {
+    const defaults = withCleanEnv(repoRoot, {}, () => loadEnv());
+    assert.equal(defaults.CODEX_MUX_MAX_PROMPT_PASTE_BYTES, 200 * 1024);
+    assert.equal(defaults.CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES, 4096);
+    assert.equal(defaults.CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS, 10);
+    const overridden = withCleanEnv(repoRoot, {
+      CODEX_MUX_MAX_PROMPT_PASTE_BYTES: "65536",
+      CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES: "1024",
+      CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS: "0"
+    }, () => loadEnv());
+    assert.equal(overridden.CODEX_MUX_MAX_PROMPT_PASTE_BYTES, 65536);
+    assert.equal(overridden.CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES, 1024);
+    assert.equal(overridden.CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS, 0);
+    assert.throws(
+      () => withCleanEnv(repoRoot, { CODEX_MUX_MAX_PROMPT_PASTE_BYTES: "1048577" }, () => loadEnv()),
+      /CODEX_MUX_MAX_PROMPT_PASTE_BYTES/
+    );
+    assert.throws(
+      () => withCleanEnv(repoRoot, { CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES: "128" }, () => loadEnv()),
+      /CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES/
+    );
+    assert.throws(
+      () => withCleanEnv(repoRoot, { CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS: "101" }, () => loadEnv()),
+      /CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS/
+    );
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("Codex TUI env defaults disable animations and pet with validated opt-back", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-tui-env-test-"));
+
+  try {
+    const defaults = withCleanEnv(repoRoot, {}, () => loadEnv());
+    assert.equal(defaults.CODEX_MUX_CODEX_TUI_ANIMATIONS, "false");
+    assert.equal(defaults.CODEX_MUX_CODEX_TUI_PET, "disabled");
+
+    const inherited = withCleanEnv(repoRoot, {
+      CODEX_MUX_CODEX_TUI_ANIMATIONS: "inherit",
+      CODEX_MUX_CODEX_TUI_PET: "inherit"
+    }, () => loadEnv());
+    assert.equal(inherited.CODEX_MUX_CODEX_TUI_ANIMATIONS, "inherit");
+    assert.equal(inherited.CODEX_MUX_CODEX_TUI_PET, "inherit");
+
+    const custom = withCleanEnv(repoRoot, {
+      CODEX_MUX_CODEX_TUI_ANIMATIONS: "true",
+      CODEX_MUX_CODEX_TUI_PET: "classic-pet"
+    }, () => loadEnv());
+    assert.equal(custom.CODEX_MUX_CODEX_TUI_ANIMATIONS, "true");
+    assert.equal(custom.CODEX_MUX_CODEX_TUI_PET, "classic-pet");
+
+    assert.throws(
+      () => withCleanEnv(repoRoot, { CODEX_MUX_CODEX_TUI_ANIMATIONS: "maybe" }, () => loadEnv()),
+      /CODEX_MUX_CODEX_TUI_ANIMATIONS/
+    );
+    assert.throws(
+      () => withCleanEnv(repoRoot, { CODEX_MUX_CODEX_TUI_PET: "bad pet" }, () => loadEnv()),
+      /CODEX_MUX_CODEX_TUI_PET/
+    );
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
+  }
+});
+
 test("terminal socket keeps create and attach size validation strict while ignoring invalid resize", () => {
   const limits = { maxInputBytes: 16_384 };
 
@@ -146,6 +214,43 @@ test("terminal socket keeps create and attach size validation strict while ignor
   });
 });
 
+test("terminal socket validates sendPrompt protocol shape and size", () => {
+  const limits = { maxInputBytes: 16_384, maxPromptPasteBytes: 8 };
+
+  assert.deepEqual(parseClientMessage(JSON.stringify({
+    type: "sendPrompt",
+    requestId: "prompt-1",
+    sessionId: "session-1",
+    data: "hello",
+    pressEnter: true,
+    bracketedPaste: true
+  }), limits), {
+    type: "sendPrompt",
+    requestId: "prompt-1",
+    sessionId: "session-1",
+    data: "hello",
+    pressEnter: true,
+    bracketedPaste: true
+  });
+
+  assert.throws(() => parseClientMessage(JSON.stringify({
+    type: "sendPrompt",
+    requestId: "prompt-2",
+    sessionId: "session-1",
+    data: "hello",
+    pressEnter: "true",
+    bracketedPaste: true
+  }), limits), /pressEnter must be a boolean/);
+  assert.throws(() => parseClientMessage(JSON.stringify({
+    type: "sendPrompt",
+    requestId: "prompt-3",
+    sessionId: "session-1",
+    data: "123456789",
+    pressEnter: true,
+    bracketedPaste: true
+  }), limits), /prompt data exceeds 8 bytes/);
+});
+
 test("audit log and sqlite state files are private to the local user", async () => {
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-permissions-test-"));
 
@@ -192,7 +297,12 @@ function withCleanEnv<T>(repoRoot: string, overrides: NodeJS.ProcessEnv, callbac
     "CODEX_MUX_PORT",
     "CODEX_MUX_PUBLIC_ORIGIN",
     "CODEX_MUX_ALLOW_NON_LOOPBACK",
-    "CODEX_MUX_MAX_LIVE_SESSIONS"
+    "CODEX_MUX_MAX_LIVE_SESSIONS",
+    "CODEX_MUX_MAX_PROMPT_PASTE_BYTES",
+    "CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES",
+    "CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS",
+    "CODEX_MUX_CODEX_TUI_ANIMATIONS",
+    "CODEX_MUX_CODEX_TUI_PET"
   ];
   const saved = new Map(keys.map((key) => [key, process.env[key]]));
 

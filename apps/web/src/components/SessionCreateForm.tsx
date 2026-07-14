@@ -7,6 +7,7 @@ interface Props {
   hosts: HostSummary[];
   resumeMemory: CodexResumeMemory[];
   disabled: boolean;
+  socketMessage: string | null;
   liveSessionCount: number;
   maxLiveSessions: number;
   preflightFailure: PreflightFailure | null;
@@ -19,6 +20,7 @@ export function SessionCreateForm({
   hosts,
   resumeMemory,
   disabled,
+  socketMessage,
   liveSessionCount,
   maxLiveSessions,
   preflightFailure,
@@ -108,7 +110,7 @@ export function SessionCreateForm({
           <select
             value={selectedHost?.id ?? ""}
             onChange={(event) => onHostChange(event.target.value)}
-            disabled={disabled || atLiveSessionLimit || enabledHosts.length === 0}
+            disabled={atLiveSessionLimit || enabledHosts.length === 0}
             aria-describedby={selectedHost ? "selected-host-summary" : undefined}
           >
             {enabledHosts.map((host) => (
@@ -121,8 +123,8 @@ export function SessionCreateForm({
           <input
             value={cwd}
             onChange={(event) => setCwd(event.target.value)}
-            disabled={disabled || atLiveSessionLimit || !selectedHost}
-            placeholder={selectedHost?.defaultCwd ?? (selectedIsLocal ? "/Users/you/Projects/codex-mux" : "/home/opc/projects")}
+            disabled={atLiveSessionLimit || !selectedHost}
+            placeholder={selectedHost?.defaultCwd ?? (selectedIsLocal ? "/Users/you/Projects/MyProject" : "/home/opc/projects")}
             aria-label="Working directory"
           />
         </label>
@@ -132,7 +134,7 @@ export function SessionCreateForm({
             value={name}
             onChange={(event) => setName(event.target.value)}
             placeholder="stable-session-name"
-            disabled={disabled || atLiveSessionLimit || !selectedHost}
+            disabled={atLiveSessionLimit || !selectedHost}
             aria-label="Optional session name"
           />
         </label>
@@ -141,7 +143,7 @@ export function SessionCreateForm({
             type="checkbox"
             checked={resumePrevious}
             onChange={(event) => setResumePrevious(event.target.checked)}
-            disabled={disabled || atLiveSessionLimit || !selectedHost}
+            disabled={atLiveSessionLimit || !selectedHost}
           />
           Resume previous Codex conversation if available
         </label>
@@ -149,6 +151,9 @@ export function SessionCreateForm({
           Start session
         </button>
       </div>
+      {disabled && socketMessage ? (
+        <div className="inline-notice" role="status">{socketMessage}</div>
+      ) : null}
       <div className="resume-indicator" aria-live="polite">
         {trimmedName
           ? matchingResume
@@ -177,7 +182,7 @@ export function SessionCreateForm({
         <div id="selected-host-summary" className="host-summary">
           {selectedHost.connectionSummary ? <span>{selectedHost.connectionSummary}</span> : null}
           {selectedIsLocal
-            ? <span>CWD is an allowlisted local macOS path such as <code>/Users/you/Projects/codex-mux</code>.</span>
+            ? <span>CWD is an allowlisted local macOS path such as <code>/Users/you/Projects/MyProject</code>.</span>
             : <span>CWD is a remote Linux path such as <code>/home/opc</code> or <code>/home/opc/projects</code>.</span>}
           <span>Default: <code>{selectedHost.defaultCwd}</code></span>
           <span>Allowed: <code>{selectedHost.allowedCwds.join(", ")}</code></span>
@@ -257,7 +262,7 @@ function PreflightFailurePanel({
 
       {failedChecks.some((check) => check.category === "remote-codex-missing") ? (
         <p className="preflight-note">
-          Codex must be installed and authenticated on the remote host. codex-mux does not store OpenAI credentials.
+          Codex must be installed and authenticated on the remote host. Promptopus does not store OpenAI credentials.
         </p>
       ) : null}
 
@@ -294,10 +299,10 @@ function CopyCommand({ label, command }: { label: string; command: string }) {
 
 function preflightPrimaryMessage(check: HostDiagnosticCheck | undefined, fallback: string): string {
   if (check?.category === "local-tmux-missing") {
-    return "Local tmux is not installed or not on PATH. Run brew install tmux, then restart codex-mux.";
+    return "Local tmux is not installed or not on PATH. Run brew install tmux, then restart Promptopus.";
   }
   if (check?.category === "local-codex-missing") {
-    return "Codex CLI is not installed or not on PATH for codex-mux on this Mac.";
+    return "Codex CLI is not installed or not on PATH for Promptopus on this Mac.";
   }
   if (check?.category === "local-cwd-missing" || check?.category === "local-cwd-not-directory" || check?.category === "local-cwd-not-allowlisted") {
     return "The selected local project CWD is missing, not a directory, or not allowlisted.";

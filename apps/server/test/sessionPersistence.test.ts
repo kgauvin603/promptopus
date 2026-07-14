@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1289,6 +1289,301 @@ test("clearing not-captured resume memory preserves available imported memory", 
   }
 });
 
+test("sendPrompt rejects empty data without writing to the terminal", async () => {
+  const { manager, process, cleanup } = await createPromptTestManager();
+
+  try {
+    const session = manager.create({
+      hostId: "devbox",
+      cwd: "/home/you/projects/app",
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    await assert.rejects(() => manager.sendPrompt({
+      sessionId: session.id,
+      data: "   \n\t",
+      actor: "test",
+      pressEnter: true,
+      bracketedPaste: true
+    }), /Prompt data is required/);
+    assert.deepEqual(process.writes, []);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("sendPrompt rejects null bytes and over-limit data", async () => {
+  const { manager, process, cleanup } = await createPromptTestManager({ maxBytes: 8 });
+
+  try {
+    const session = manager.create({
+      hostId: "devbox",
+      cwd: "/home/you/projects/app",
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    await assert.rejects(() => manager.sendPrompt({
+      sessionId: session.id,
+      data: "hello\u0000there",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: false
+    }), /null bytes/);
+    await assert.rejects(() => manager.sendPrompt({
+      sessionId: session.id,
+      data: "123456789",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: false
+    }), /exceeds 8 bytes/);
+    assert.deepEqual(process.writes, []);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("sendPrompt chunks large data without bracketed paste markers", async () => {
+  const { manager, process, cleanup } = await createPromptTestManager({ chunkBytes: 4 });
+
+  try {
+    const session = manager.create({
+      hostId: "devbox",
+      cwd: "/home/you/projects/app",
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+    const progress: Array<{ sentBytes: number; totalBytes: number }> = [];
+
+    await manager.sendPrompt({
+      sessionId: session.id,
+      data: "abcdefghi",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: false,
+      onProgress: (event) => progress.push(event)
+    });
+
+    assert.deepEqual(process.writes, ["abcd", "efgh", "i"]);
+    assert.deepEqual(progress.at(-1), { sentBytes: 9, totalBytes: 9 });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("sendPrompt uses bracketed paste markers and optional final Enter", async () => {
+  const { manager, process, cleanup } = await createPromptTestManager({ chunkBytes: 64 });
+
+  try {
+    const session = manager.create({
+      hostId: "devbox",
+      cwd: "/home/you/projects/app",
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    await manager.sendPrompt({
+      sessionId: session.id,
+      data: "hello",
+      actor: "test",
+      pressEnter: true,
+      bracketedPaste: true
+    });
+    assert.deepEqual(process.writes, ["\x1b[200~", "hello", "\x1b[201~", "\r"]);
+
+    process.writes = [];
+    await manager.sendPrompt({
+      sessionId: session.id,
+      data: "hello",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: true
+    });
+    assert.deepEqual(process.writes, ["\x1b[200~", "hello", "\x1b[201~"]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("savePromptSpecificationAndSendReference writes inside local project and sends only the reference", async () => {
+  const { manager, process, projectRoot, cleanup } = await createLocalPromptTestManager();
+
+  try {
+    const session = manager.create({
+      hostId: "local-project",
+      cwd: projectRoot,
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    const saved = await manager.savePromptSpecificationAndSendReference({
+      sessionId: session.id,
+      data: "Build the feature.\n\nPreserve Unicode: café",
+      destinationDirectory: ".codex/specifications",
+      filename: "2026-07-14-1200-feature.md",
+      referenceInstruction: "Read .codex/specifications/2026-07-14-1200-feature.md",
+      actor: "test",
+      pressEnter: true,
+      bracketedPaste: true
+    });
+
+    assert.equal(saved.relativePath, ".codex/specifications/2026-07-14-1200-feature.md");
+    assert.ok((await realpath(saved.absolutePath)).startsWith(await realpath(projectRoot)));
+    const savedText = await readFile(saved.absolutePath, "utf8");
+    assert.match(savedText, /Build the feature/);
+    assert.match(savedText, /café/);
+    assert.doesNotMatch(process.writes.join(""), /Build the feature/);
+    assert.deepEqual(process.writes, [
+      "\x1b[200~",
+      "Read .codex/specifications/2026-07-14-1200-feature.md",
+      "\x1b[201~",
+      "\r"
+    ]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("savePromptSpecificationAndSendReference rejects traversal before terminal delivery", async () => {
+  const { manager, process, projectRoot, cleanup } = await createLocalPromptTestManager();
+
+  try {
+    const session = manager.create({
+      hostId: "local-project",
+      cwd: projectRoot,
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    await assert.rejects(() => manager.savePromptSpecificationAndSendReference({
+      sessionId: session.id,
+      data: "secret task",
+      destinationDirectory: "../outside",
+      filename: "task.md",
+      referenceInstruction: "Read outside/task.md",
+      actor: "test",
+      pressEnter: true,
+      bracketedPaste: true
+    }), /escape the project root/);
+    assert.deepEqual(process.writes, []);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("savePromptSpecificationAndSendReference allocates unique filenames", async () => {
+  const { manager, projectRoot, cleanup } = await createLocalPromptTestManager();
+
+  try {
+    const session = manager.create({
+      hostId: "local-project",
+      cwd: projectRoot,
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    const first = await manager.savePromptSpecificationAndSendReference({
+      sessionId: session.id,
+      data: "first",
+      destinationDirectory: ".codex/specifications",
+      filename: "task.md",
+      referenceInstruction: "Read .codex/specifications/task.md",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: false
+    });
+    const second = await manager.savePromptSpecificationAndSendReference({
+      sessionId: session.id,
+      data: "second",
+      destinationDirectory: ".codex/specifications",
+      filename: "task.md",
+      referenceInstruction: "Read .codex/specifications/task-2.md",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: false
+    });
+
+    assert.equal(first.relativePath, ".codex/specifications/task.md");
+    assert.equal(second.relativePath, ".codex/specifications/task-2.md");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("sendPrompt audit metadata omits prompt body", async () => {
+  const auditEvents: unknown[] = [];
+  const { manager, cleanup } = await createPromptTestManager({
+    auditLog: { write(event: unknown) { auditEvents.push(event); } }
+  });
+
+  try {
+    const session = manager.create({
+      hostId: "devbox",
+      cwd: "/home/you/projects/app",
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    await manager.sendPrompt({
+      sessionId: session.id,
+      data: "SECRET_PROMPT_BODY",
+      actor: "test",
+      pressEnter: true,
+      bracketedPaste: true
+    });
+
+    const auditJson = JSON.stringify(auditEvents);
+    assert.doesNotMatch(auditJson, /SECRET_PROMPT_BODY/);
+    assert.match(auditJson, /"byteCount":18/);
+    assert.match(auditJson, /"lineCount":1/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("concurrent sendPrompt requests do not interleave", async () => {
+  const { manager, process, cleanup } = await createPromptTestManager({ chunkBytes: 4, chunkDelayMs: 20 });
+
+  try {
+    const session = manager.create({
+      hostId: "devbox",
+      cwd: "/home/you/projects/app",
+      name: "Prompt Test",
+      size: { cols: 120, rows: 32 },
+      actor: "test"
+    }, () => undefined);
+
+    const first = manager.sendPrompt({
+      sessionId: session.id,
+      data: "abcdefgh",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: false
+    });
+    await assert.rejects(() => manager.sendPrompt({
+      sessionId: session.id,
+      data: "1234",
+      actor: "test",
+      pressEnter: false,
+      bracketedPaste: false
+    }), /already in progress/);
+    await first;
+
+    assert.deepEqual(process.writes, ["abcd", "efgh"]);
+  } finally {
+    await cleanup();
+  }
+});
+
 class FakeTerminalProcess implements TerminalProcess {
   disposed = false;
   killed = false;
@@ -1321,6 +1616,98 @@ class FakeTerminalProcess implements TerminalProcess {
   fail(exitCode: number): void {
     this.exitCallback?.({ exitCode, signal: null });
   }
+}
+
+async function createPromptTestManager(options: {
+  maxBytes?: number;
+  chunkBytes?: number;
+  chunkDelayMs?: number;
+  auditLog?: { write(event: unknown): void };
+} = {}): Promise<{ manager: SessionManager; process: FakeTerminalProcess; cleanup(): Promise<void> }> {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-prompt-test-"));
+  const hostsFile = "hosts.local.json";
+  await writeFile(path.join(repoRoot, hostsFile), JSON.stringify({
+    hosts: [{
+      id: "devbox",
+      label: "Dev Box",
+      sshAlias: "devbox",
+      defaultCwd: "/home/you/projects/app",
+      allowedCwds: ["/home/you/projects"],
+      codexCommand: "codex",
+      enabled: true,
+      adapter: "ssh-tmux-codex"
+    }]
+  }));
+
+  const process = new FakeTerminalProcess();
+  const manager = new SessionManager({
+    hostRegistry: HostRegistry.load(hostsFile, repoRoot),
+    auditLog: (options.auditLog ?? { write() { /* test no-op */ } }) as never,
+    sshBatchMode: true,
+    maxSessions: 8,
+    maxSessionsPerHost: 4,
+    idleTimeoutMs: 0,
+    promptPaste: {
+      maxBytes: options.maxBytes ?? 1024,
+      chunkBytes: options.chunkBytes ?? 4096,
+      chunkDelayMs: options.chunkDelayMs ?? 0
+    },
+    processFactory: () => process
+  });
+
+  return {
+    manager,
+    process,
+    cleanup: async () => {
+      manager.close();
+      await rm(repoRoot, { recursive: true, force: true });
+    }
+  };
+}
+
+async function createLocalPromptTestManager(): Promise<{ manager: SessionManager; process: FakeTerminalProcess; projectRoot: string; cleanup(): Promise<void> }> {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-local-prompt-test-"));
+  const projectRoot = path.join(repoRoot, "Projects", "App");
+  const hostsFile = "hosts.local.json";
+  await mkdir(projectRoot, { recursive: true });
+  await writeFile(path.join(repoRoot, hostsFile), JSON.stringify({
+    hosts: [{
+      id: "local-project",
+      label: "Local Project",
+      defaultCwd: projectRoot,
+      allowedCwds: [projectRoot],
+      codexCommand: "codex",
+      enabled: true,
+      adapter: "local-tmux-codex",
+      tmuxPrefix: "codex-mux-local"
+    }]
+  }));
+
+  const process = new FakeTerminalProcess();
+  const manager = new SessionManager({
+    hostRegistry: HostRegistry.load(hostsFile, repoRoot),
+    auditLog: { write() { /* test no-op */ } } as never,
+    sshBatchMode: true,
+    maxSessions: 8,
+    maxSessionsPerHost: 4,
+    idleTimeoutMs: 0,
+    promptPaste: {
+      maxBytes: 1024,
+      chunkBytes: 4096,
+      chunkDelayMs: 0
+    },
+    processFactory: () => process
+  });
+
+  return {
+    manager,
+    process,
+    projectRoot,
+    cleanup: async () => {
+      manager.close();
+      await rm(repoRoot, { recursive: true, force: true });
+    }
+  };
 }
 
 function sleep(ms: number): Promise<void> {

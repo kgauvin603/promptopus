@@ -23,6 +23,8 @@ Browser xterm.js pane
 
 Output flows back in reverse.
 
+Large prompt delivery uses the same WebSocket and `SessionManager.sendPrompt` terminal-write path as typed terminal input. The browser computes prompt metrics and risk warnings locally, then sends either the full prompt or a short reference prompt. For local Mac project sessions, `savePromptSpecificationAndSendReference` first writes the full specification into the allowlisted project through `SpecificationFileService`, verifies the file, then calls the normal prompt delivery path with the reference instruction.
+
 ## Components
 
 - `apps/web`: React app, terminal grid, auth gate, session create form, SSH key and saved-host/local-target management panels.
@@ -31,6 +33,15 @@ Output flows back in reverse.
 - `config`: Local host and SSH key registries. `hosts.local.json` and `ssh-keys.local.json` are ignored by git.
 - `.local`: Ignored local SQLite database, JSONL audit log, logs, and managed SSH private key vault.
 - `prompts`: Codex implementation work orders.
+
+Prompt safety is split across small modules:
+
+- `PromptMetrics` and token estimation run in the web app and are intentionally non-blocking approximations.
+- `PromptRiskEvaluator` combines prompt metrics, server-provided thresholds, and optional context metadata.
+- `CodexContextStatus` is carried in the shared protocol. It is currently `unavailable` for terminal adapters because the Codex CLI does not expose reliable context usage through the app's terminal path.
+- `SpecificationFileService` performs server-side project-root validation, atomic-ish local file writes, duplicate filename allocation, and file verification before any reference prompt is sent.
+
+Terminal layout is a frontend concern carried in the `hello` protocol as `TerminalLayoutConfiguration`. The backend validates `PROMPTOPUS_TERMINAL_HEIGHT`, `PROMPTOPUS_TERMINAL_MAX_HEIGHT`, and `PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS`; the React workbench applies them as CSS variables. xterm.js owns terminal scrollback inside a bounded viewport, while `FitAddon` and `ResizeObserver` keep rows/columns synchronized with the backend PTY. Page-level terminal output scrolling is intentionally avoided.
 
 ## Adapter boundary
 
@@ -107,6 +118,8 @@ Failed auth audit metadata records pathnames without query strings so accidental
 The SSH/tmux adapter builds OpenSSH argv arrays directly and prefers `/usr/bin/ssh` on macOS when present. Alias mode appends the allowlisted alias. Structured mode appends `-i <resolved-key-path> -o IdentitiesOnly=yes -p <port> <user>@<host>`, including port 22 as `-p 22`; it never formats the target as `user@host:port`. Both modes keep `StrictHostKeyChecking=yes` and never accept browser-provided SSH options.
 
 The local-tmux adapter builds local `tmux` argv arrays directly and requires `node-pty` for production interaction and resize. Local startup preflight validates the target config, exact cwd existence, directory type, cwd allowlist, `node-pty`, `tmux`, and Codex command resolution before creating a terminal card. The backend resolves local executables through the process `PATH`, common macOS install paths, `$HOME/.local/bin`, `$HOME/bin`, and optional `CODEX_MUX_LOCAL_PATH_EXTRA`; the browser never supplies executable names. The adapter starts or attaches with `tmux new-session -A -s <safe-name> 'cd <safe-local-cwd> && exec codex...'`, where the cwd is a validated allowlisted local path and the Codex command comes only from server-side config. Local project discovery is owner-authenticated, lists immediate child directories under `CODEX_MUX_LOCAL_PROJECT_ROOTS`, skips hidden directories and symlinks, and does not read project contents.
+
+Promptopus-managed Codex launches add server-side Codex CLI config overrides before any `resume` subcommand. By default they pass `-c tui.animations=false` and `-c 'tui.pet="disabled"'` so new local and SSH sessions start without TUI animations or the terminal assistant. The overrides are controlled by `CODEX_MUX_CODEX_TUI_ANIMATIONS` and `CODEX_MUX_CODEX_TUI_PET`; setting either to `inherit` lets normal Codex configuration layers decide. Promptopus does not edit `~/.codex/config.toml`.
 
 ## Why tmux
 

@@ -43,13 +43,38 @@ export async function buildApp(env: AppEnv) {
     maxSessionsPerHost: env.CODEX_MUX_MAX_SESSIONS_PER_HOST,
     idleTimeoutMs: env.CODEX_MUX_IDLE_TIMEOUT_MS,
     saveCloseTimeoutMs: env.CODEX_MUX_SAVE_CLOSE_TIMEOUT_MS,
-    localPathExtra: env.CODEX_MUX_LOCAL_PATH_EXTRA
+    promptPaste: {
+      maxBytes: env.CODEX_MUX_MAX_PROMPT_PASTE_BYTES,
+      chunkBytes: env.CODEX_MUX_PROMPT_PASTE_CHUNK_BYTES,
+      chunkDelayMs: env.CODEX_MUX_PROMPT_PASTE_CHUNK_DELAY_MS
+    },
+    promptThresholds: {
+      advisoryTokenThreshold: env.CODEX_MUX_PROMPT_ADVISORY_TOKENS,
+      strongWarningTokenThreshold: env.CODEX_MUX_PROMPT_STRONG_WARNING_TOKENS,
+      confirmationRequiredTokenThreshold: env.CODEX_MUX_PROMPT_CONFIRMATION_TOKENS,
+      contextRiskWarningPercent: env.CODEX_MUX_PROMPT_CONTEXT_WARNING_PERCENT,
+      contextRiskCriticalPercent: env.CODEX_MUX_PROMPT_CONTEXT_CRITICAL_PERCENT,
+      requireConfirmation: env.CODEX_MUX_PROMPT_REQUIRE_CONFIRMATION === "true",
+      defaultSpecificationDirectory: env.CODEX_MUX_PROMPT_SPEC_DIRECTORY,
+      preferredSpecificationExtension: env.CODEX_MUX_PROMPT_SPEC_EXTENSION
+    },
+    terminalLayout: {
+      terminalHeight: env.PROMPTOPUS_TERMINAL_HEIGHT,
+      terminalMaxHeight: env.PROMPTOPUS_TERMINAL_MAX_HEIGHT,
+      collapseInactiveSessions: env.collapseInactiveSessions
+    },
+    localPathExtra: env.CODEX_MUX_LOCAL_PATH_EXTRA,
+    codexTui: {
+      animations: env.CODEX_MUX_CODEX_TUI_ANIMATIONS,
+      pet: env.CODEX_MUX_CODEX_TUI_PET
+    }
   });
   const wss = createTerminalSocketServer({
     auth,
     sessionManager,
     publicOrigin: env.CODEX_MUX_PUBLIC_ORIGIN,
     maxInputBytes: env.CODEX_MUX_MAX_INPUT_BYTES,
+    maxPromptPasteBytes: env.CODEX_MUX_MAX_PROMPT_PASTE_BYTES,
     logger: app.log
   });
 
@@ -60,7 +85,7 @@ export async function buildApp(env: AppEnv) {
     credentials: false
   });
 
-  app.get("/healthz", async () => ({ ok: true, time: new Date().toISOString() }));
+  app.get("/healthz", async () => ({ ok: true, app: "codex-mux", time: new Date().toISOString() }));
   app.get("/api/hosts", { preHandler: auth.requireHttpAuth }, async () => ({ hosts: hostRegistry.list() }));
   app.get("/api/local-projects", { preHandler: auth.requireHttpAuth }, async () => ({
     projects: listLocalProjects(env.localProjectRoots ?? [], hostRegistry)
@@ -327,9 +352,10 @@ export async function buildApp(env: AppEnv) {
     if (!authorizeUpgrade({
       auth,
       sessionManager,
-      publicOrigin: env.CODEX_MUX_PUBLIC_ORIGIN,
-      maxInputBytes: env.CODEX_MUX_MAX_INPUT_BYTES
-    }, request)) {
+        publicOrigin: env.CODEX_MUX_PUBLIC_ORIGIN,
+        maxInputBytes: env.CODEX_MUX_MAX_INPUT_BYTES,
+        maxPromptPasteBytes: env.CODEX_MUX_MAX_PROMPT_PASTE_BYTES
+      }, request)) {
       auditLog.write({
         type: "auth.failed",
         actor: "unknown",

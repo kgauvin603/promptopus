@@ -1,4 +1,4 @@
-export const PROTOCOL_VERSION = 4 as const;
+export const PROTOCOL_VERSION = 5 as const;
 
 export type AdapterKind = "mock" | "ssh-tmux-codex" | "local-tmux-codex" | "local-pty" | "codex-app-server";
 
@@ -149,6 +149,42 @@ export interface TerminalSize {
   rows: number;
 }
 
+export type PromptWarningSeverity = "info" | "advisory" | "warning" | "critical";
+
+export interface PromptThresholdConfiguration {
+  advisoryTokenThreshold: number;
+  strongWarningTokenThreshold: number;
+  confirmationRequiredTokenThreshold: number;
+  contextRiskWarningPercent: number;
+  contextRiskCriticalPercent: number;
+  requireConfirmation: boolean;
+  defaultSpecificationDirectory: string;
+  preferredSpecificationExtension: string;
+}
+
+export interface CodexContextStatus {
+  state: "unavailable" | "estimated" | "available";
+  message: string;
+  contextWindowTokens?: number;
+  usedTokens?: number;
+  remainingTokens?: number;
+  percentRemaining?: number;
+  source?: string;
+}
+
+export interface TerminalLayoutConfiguration {
+  terminalHeight: string;
+  terminalMaxHeight: string;
+  collapseInactiveSessions: boolean;
+}
+
+export interface SavedSpecificationSummary {
+  absolutePath: string;
+  relativePath: string;
+  bytesWritten: number;
+  createdAt: string;
+}
+
 export type AppServerEventKind =
   | "lifecycle"
   | "thread"
@@ -193,6 +229,25 @@ export type ClientToServerMessage =
       type: "input";
       sessionId: string;
       data: string;
+    }
+  | {
+      type: "sendPrompt";
+      requestId: string;
+      sessionId: string;
+      data: string;
+      pressEnter: boolean;
+      bracketedPaste: boolean;
+    }
+  | {
+      type: "savePromptSpecificationAndSendReference";
+      requestId: string;
+      sessionId: string;
+      data: string;
+      destinationDirectory: string;
+      filename: string;
+      referenceInstruction: string;
+      pressEnter: boolean;
+      bracketedPaste: boolean;
     }
   | {
       type: "resize";
@@ -256,6 +311,9 @@ export type ServerToClientMessage =
       sessions: SessionSummary[];
       resumeMemory: CodexResumeMemory[];
       maxLiveSessions: number;
+      promptThresholds: PromptThresholdConfiguration;
+      codexContext: CodexContextStatus;
+      terminalLayout: TerminalLayoutConfiguration;
     }
   | {
       type: "sessionCreated";
@@ -298,6 +356,21 @@ export type ServerToClientMessage =
       ok: boolean;
       message: string;
       memory?: CodexResumeMemory;
+    }
+  | {
+      type: "promptSendProgress";
+      requestId: string;
+      sessionId: string;
+      sentBytes: number;
+      totalBytes: number;
+    }
+  | {
+      type: "promptSendResult";
+      requestId: string;
+      sessionId: string;
+      ok: boolean;
+      message: string;
+      savedSpecification?: SavedSpecificationSummary;
     }
   | {
       type: "resumeMemoryUpdated";

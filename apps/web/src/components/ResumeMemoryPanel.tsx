@@ -92,7 +92,7 @@ export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, 
 
       <form className="management-form" onSubmit={submitImport} aria-label="Import external Codex resume ID">
         <div className="form-note">
-          Use this when you already have a Codex session started outside codex-mux. Paste either the UUID or the exact command, for example: <code>codex resume 00000000-0000-0000-0000-000000000000</code>.
+          Use this when you already have a Codex session started outside Promptopus. Paste either the UUID or the exact command, for example: <code>codex resume 00000000-0000-0000-0000-000000000000</code>.
         </div>
         <label>
           Target
@@ -128,7 +128,7 @@ export function ResumeMemoryPanel({ token, hosts, resumeMemory, onForgetResume, 
         </label>
         <label>
           Note
-          <input value={note} onChange={(event) => setNote(event.target.value)} disabled={busy} placeholder="Imported from terminal session before codex-mux" />
+          <input value={note} onChange={(event) => setNote(event.target.value)} disabled={busy} placeholder="Imported from terminal session before Promptopus" />
         </label>
         <label className="checkbox-label">
           <input type="checkbox" checked={overwrite} onChange={(event) => setOverwrite(event.target.checked)} disabled={busy} />

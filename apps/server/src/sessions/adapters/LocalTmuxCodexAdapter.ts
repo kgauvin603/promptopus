@@ -3,6 +3,8 @@ import type { ResumeStrategy } from "@codex-mux/shared/protocol";
 import type { HostConfig } from "../../config/hostRegistry.js";
 import { localCommandEnv, resolveCodexCommand, resolveTmuxExecutable } from "../../config/localCommands.js";
 import { normalizeLocalPath, parseCodexCommand, sanitizeTmuxName, shellQuote } from "../../utils/safeNames.js";
+import type { CodexTuiLaunchConfig } from "../codexTuiConfig.js";
+import { applyCodexTuiLaunchOverrides } from "../codexTuiConfig.js";
 import { parseSafeResumeArg } from "../codexResume.js";
 import type { TerminalExit, TerminalProcess } from "../TerminalProcess.js";
 import type { CodexResumeLaunch, SshTmuxStartMode } from "./SshTmuxCodexAdapter.js";
@@ -43,6 +45,7 @@ export interface LocalTmuxCodexOptions {
   mode: SshTmuxStartMode;
   resume?: CodexResumeLaunch;
   localPathExtra?: string;
+  codexTui?: CodexTuiLaunchConfig;
 }
 
 export class LocalTmuxCodexProcess implements TerminalProcess {
@@ -124,6 +127,7 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
         localPathExtra: this.options.localPathExtra ?? ""
       };
       if (this.options.resume) launchOptions.resume = this.options.resume;
+      if (this.options.codexTui) launchOptions.codexTui = this.options.codexTui;
       const args = buildLocalTmuxCodexArgs(launchOptions);
       const launchSize = this.consumePendingResize() ?? { cols: this.options.cols, rows: this.options.rows };
       this.emit(`\x1b[90mlocal tmux: ${tmuxExecutable} ${args.join(" ")}\x1b[0m\r\n`);
@@ -210,10 +214,11 @@ export function buildLocalTmuxCodexArgs(options: {
   mode: SshTmuxStartMode;
   resume?: CodexResumeLaunch;
   localPathExtra?: string;
+  codexTui?: CodexTuiLaunchConfig;
 }): string[] {
   const safeTmuxName = sanitizeTmuxName(options.tmuxName);
   if (options.mode === "attach-existing") return ["attach-session", "-t", safeTmuxName];
-  return ["new-session", "-A", "-s", safeTmuxName, buildLocalCodexShellCommand(options.cwd, options.codexCommand, options.resume, options.localPathExtra)];
+  return ["new-session", "-A", "-s", safeTmuxName, buildLocalCodexShellCommand(options.cwd, options.codexCommand, options.resume, options.localPathExtra, options.codexTui)];
 }
 
 export function buildLocalTmuxSendKeysArgs(tmuxName: string, command: SaveCloseCommand): string[] {
@@ -229,10 +234,13 @@ export function buildLocalTmuxKillArgs(tmuxName: string): string[] {
   return ["kill-session", "-t", sanitizeTmuxName(tmuxName)];
 }
 
-export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, resume?: CodexResumeLaunch, localPathExtra = ""): string {
+export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, resume?: CodexResumeLaunch, localPathExtra = "", codexTui?: CodexTuiLaunchConfig): string {
   const normalizedCwd = normalizeLocalPath(cwd);
   const resolvedCodex = resolveCodexCommand(codexCommand, localPathExtra);
-  const codexArgv = resolvedCodex ? [resolvedCodex.executable, ...resolvedCodex.args] : parseCodexCommand(codexCommand);
+  const codexArgv = applyCodexTuiLaunchOverrides(
+    resolvedCodex ? [resolvedCodex.executable, ...resolvedCodex.args] : parseCodexCommand(codexCommand),
+    codexTui
+  );
   if (resume?.strategy === "session-id") {
     const parsed = parseSafeResumeArg(resume.resumeArg);
     if (!parsed) throw new Error("Unsafe Codex resume arg");

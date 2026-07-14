@@ -1,5 +1,5 @@
 import { nanoid } from "nanoid";
-import type { CodexResumeMemory, HostDiagnosticResult, ResumeStrategy, ServerToClientMessage, SessionSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, CodexResumeMemory, HostDiagnosticResult, PromptThresholdConfiguration, ResumeStrategy, SavedSpecificationSummary, ServerToClientMessage, SessionSummary, TerminalLayoutConfiguration, TerminalSize } from "@codex-mux/shared/protocol";
 import { isTerminalSize, PROTOCOL_VERSION } from "@codex-mux/shared/protocol";
 import type { AuditLog } from "../db/auditLog.js";
 import type { SessionStore } from "../db/sessionStore.js";
@@ -8,7 +8,9 @@ import type { HostConfig } from "../config/hostRegistry.js";
 import { resolveTmuxExecutable } from "../config/localCommands.js";
 import { runHostDiagnostics } from "../diagnostics/hostDiagnostics.js";
 import { sanitizeId, sanitizeTmuxName } from "../utils/safeNames.js";
+import type { CodexTuiLaunchConfig } from "./codexTuiConfig.js";
 import type { TerminalProcess } from "./TerminalProcess.js";
+import { SpecificationFileService } from "./SpecificationFileService.js";
 import { MockTerminalProcess } from "./adapters/MockTerminalAdapter.js";
 import { LocalTmuxCodexProcess } from "./adapters/LocalTmuxCodexAdapter.js";
 import { SshTmuxCodexProcess, type CodexResumeLaunch, type SshTmuxStartMode } from "./adapters/SshTmuxCodexAdapter.js";
@@ -25,6 +27,14 @@ import {
 export type ClientSender = (message: ServerToClientMessage) => void;
 const DEFAULT_SAVE_CLOSE_TIMEOUT_MS = 30_000;
 const SAVE_CLOSE_POLL_INTERVAL_MS = 500;
+const DEFAULT_PROMPT_PASTE_MAX_BYTES = 200 * 1024;
+const DEFAULT_PROMPT_PASTE_CHUNK_BYTES = 4_096;
+const DEFAULT_PROMPT_PASTE_CHUNK_DELAY_MS = 10;
+const DEFAULT_TERMINAL_LAYOUT: TerminalLayoutConfiguration = {
+  terminalHeight: "60vh",
+  terminalMaxHeight: "760px",
+  collapseInactiveSessions: true
+};
 
 interface ManagedSession {
   summary: SessionSummary;
@@ -34,6 +44,7 @@ interface ManagedSession {
   explicitSessionName: string | null;
   saveCloseSequence: Promise<void> | undefined;
   saveCloseRequestIds: Set<string>;
+  promptSendSequence: Promise<void> | undefined;
   deleteAfterSaveRequestId: string | undefined;
   resumeMemory: CodexResumeMemory | undefined;
   lastSize: TerminalSize | undefined;
@@ -77,7 +88,15 @@ export interface SessionManagerOptions {
   maxSessionsPerHost: number;
   idleTimeoutMs: number;
   saveCloseTimeoutMs?: number;
+  promptPaste?: {
+    maxBytes?: number;
+    chunkBytes?: number;
+    chunkDelayMs?: number;
+  };
+  promptThresholds?: PromptThresholdConfiguration;
+  terminalLayout?: TerminalLayoutConfiguration;
   localPathExtra?: string;
+  codexTui?: CodexTuiLaunchConfig;
   processFactory?: TerminalProcessFactory;
 }
 
@@ -100,6 +119,40 @@ export interface SaveAndCloseActiveResult {
   skipped: Array<{ sessionId: string; reason: string }>;
 }
 
+export interface SendPromptInput {
+  sessionId: string;
+  data: string;
+  actor: string;
+  pressEnter: boolean;
+  bracketedPaste: boolean;
+  onProgress?: (progress: { sentBytes: number; totalBytes: number }) => void;
+}
+
+export interface SavePromptSpecificationAndSendReferenceInput {
+  sessionId: string;
+  data: string;
+  destinationDirectory: string;
+  filename: string;
+  referenceInstruction: string;
+  actor: string;
+  pressEnter: boolean;
+  bracketedPaste: boolean;
+  onProgress?: (progress: { sentBytes: number; totalBytes: number }) => void;
+}
+
+export class SavedSpecificationReferenceSendError extends Error {
+  constructor(message: string, readonly savedSpecification: SavedSpecificationSummary) {
+    super(message);
+    this.name = "SavedSpecificationReferenceSendError";
+  }
+}
+
+interface PromptPasteConfig {
+  maxBytes: number;
+  chunkBytes: number;
+  chunkDelayMs: number;
+}
+
 function terminalSizesEqual(left: TerminalSize | undefined, right: TerminalSize): boolean {
   return left !== undefined && left.cols === right.cols && left.rows === right.rows;
 }
@@ -116,6 +169,27 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function defaultPromptThresholds(): PromptThresholdConfiguration {
+  return {
+    advisoryTokenThreshold: 8_000,
+    strongWarningTokenThreshold: 16_000,
+    confirmationRequiredTokenThreshold: 32_000,
+    contextRiskWarningPercent: 20,
+    contextRiskCriticalPercent: 50,
+    requireConfirmation: true,
+    defaultSpecificationDirectory: ".codex/specifications",
+    preferredSpecificationExtension: "md"
+  };
+}
+
+function unavailableCodexContext(): CodexContextStatus {
+  return {
+    state: "unavailable",
+    message: "Context remaining: unavailable. Codex CLI does not currently expose reliable context usage metadata to codex-mux.",
+    source: "codex-cli"
+  };
+}
+
 function saveCloseResultMessage(memory: CodexResumeMemory | null | undefined): string {
   if (memory?.status !== "available") return "Resume not captured.";
   if (memory.strategy === "last-in-cwd") return "Resume saved using latest Codex session in this CWD.";
@@ -127,10 +201,22 @@ export class SessionManager {
   private readonly idleTimer: NodeJS.Timeout | undefined;
   private readonly saveCloseTimeoutMs: number;
   private readonly maxLiveSessions: number;
+  private readonly promptPaste: PromptPasteConfig;
+  private readonly promptThresholds: PromptThresholdConfiguration;
+  private readonly terminalLayout: TerminalLayoutConfiguration;
+  private readonly specificationFiles: SpecificationFileService;
 
   constructor(private readonly options: SessionManagerOptions) {
     this.saveCloseTimeoutMs = options.saveCloseTimeoutMs ?? DEFAULT_SAVE_CLOSE_TIMEOUT_MS;
     this.maxLiveSessions = options.maxLiveSessions ?? 6;
+    this.promptPaste = {
+      maxBytes: options.promptPaste?.maxBytes ?? DEFAULT_PROMPT_PASTE_MAX_BYTES,
+      chunkBytes: options.promptPaste?.chunkBytes ?? DEFAULT_PROMPT_PASTE_CHUNK_BYTES,
+      chunkDelayMs: options.promptPaste?.chunkDelayMs ?? DEFAULT_PROMPT_PASTE_CHUNK_DELAY_MS
+    };
+    this.promptThresholds = options.promptThresholds ?? defaultPromptThresholds();
+    this.terminalLayout = options.terminalLayout ?? DEFAULT_TERMINAL_LAYOUT;
+    this.specificationFiles = new SpecificationFileService(options.hostRegistry);
     this.restoreStaleSessions();
     if (options.idleTimeoutMs > 0) {
       this.idleTimer = setInterval(() => this.expireIdleSessions(), Math.min(options.idleTimeoutMs, 60_000));
@@ -249,6 +335,7 @@ export class SessionManager {
       explicitSessionName,
       saveCloseSequence: undefined,
       saveCloseRequestIds: new Set(),
+      promptSendSequence: undefined,
       deleteAfterSaveRequestId: undefined,
       resumeMemory: resumeMemory ?? undefined,
       lastSize: cloneTerminalSize(input.size)
@@ -362,6 +449,110 @@ export class SessionManager {
     managed.process.write(data);
   }
 
+  async sendPrompt(input: SendPromptInput): Promise<void> {
+    if (typeof input.pressEnter !== "boolean") throw new Error("pressEnter must be a boolean");
+    if (typeof input.bracketedPaste !== "boolean") throw new Error("bracketedPaste must be a boolean");
+    if (typeof input.data !== "string") throw new Error("data is required");
+
+    const managed = this.mustGet(input.sessionId);
+    const normalizedData = input.data.replace(/\r\n?/g, "\n");
+    const byteCount = Buffer.byteLength(normalizedData, "utf8");
+    const lineCount = lineCountForPrompt(normalizedData);
+    const metadata = {
+      byteCount,
+      lineCount,
+      bracketedPaste: input.bracketedPaste,
+      pressEnter: input.pressEnter
+    };
+    let ownedSequence: Promise<void> | undefined;
+
+    try {
+      if (normalizedData.includes("\u0000")) throw promptSendError("Prompt data cannot contain null bytes.", "null-byte");
+      assertCanAcceptPrompt(managed, normalizedData, byteCount, this.promptPaste.maxBytes);
+      if (managed.promptSendSequence) {
+        throw promptSendError("Another prompt send is already in progress for this session.", "concurrent-send");
+      }
+
+      const sequence = this.runPromptSendSequence(managed, normalizedData, byteCount, input);
+      managed.promptSendSequence = sequence;
+      ownedSequence = sequence;
+      await sequence;
+      this.options.auditLog.write({
+        type: "session.prompt_send",
+        actor: input.actor,
+        sessionId: managed.summary.id,
+        hostId: managed.summary.hostId,
+        cwd: managed.summary.cwd,
+        adapter: managed.summary.adapter,
+        result: "success",
+        metadata
+      });
+    } catch (error) {
+      this.options.auditLog.write({
+        type: "session.prompt_send",
+        actor: input.actor,
+        sessionId: managed.summary.id,
+        hostId: managed.summary.hostId,
+        cwd: managed.summary.cwd,
+        adapter: managed.summary.adapter,
+        result: "failure",
+        metadata: {
+          ...metadata,
+          errorCategory: promptSendErrorCategory(error)
+        }
+      });
+      throw error;
+    } finally {
+      if (ownedSequence && managed.promptSendSequence === ownedSequence) managed.promptSendSequence = undefined;
+    }
+  }
+
+  async savePromptSpecificationAndSendReference(input: SavePromptSpecificationAndSendReferenceInput): Promise<SavedSpecificationSummary> {
+    if (typeof input.referenceInstruction !== "string" || input.referenceInstruction.trim().length === 0) {
+      throw new Error("Reference instruction is required.");
+    }
+    const managed = this.mustGet(input.sessionId);
+    const savedSpecification = this.specificationFiles.save({
+      session: managed.summary,
+      prompt: input.data,
+      destinationDirectory: input.destinationDirectory,
+      filename: input.filename,
+      actor: input.actor
+    });
+
+    try {
+      await this.sendPrompt({
+        sessionId: input.sessionId,
+        data: input.referenceInstruction,
+        actor: input.actor,
+        pressEnter: input.pressEnter,
+        bracketedPaste: input.bracketedPaste,
+        ...(input.onProgress ? { onProgress: input.onProgress } : {})
+      });
+    } catch (error) {
+      throw new SavedSpecificationReferenceSendError(
+        `Specification saved to ${savedSpecification.relativePath}, but terminal delivery failed: ${error instanceof Error ? error.message : String(error)}`,
+        savedSpecification
+      );
+    }
+
+    this.options.auditLog.write({
+      type: "session.prompt_specification_saved",
+      actor: input.actor,
+      sessionId: managed.summary.id,
+      hostId: managed.summary.hostId,
+      cwd: managed.summary.cwd,
+      adapter: managed.summary.adapter,
+      result: "success",
+      metadata: {
+        relativePath: savedSpecification.relativePath,
+        bytesWritten: savedSpecification.bytesWritten
+      }
+    });
+
+    return savedSpecification;
+  }
+
   resize(sessionId: string, size: TerminalSize): void {
     if (!isTerminalSize(size)) return;
     this.resizeProcessIfChanged(this.mustGet(sessionId), size);
@@ -371,6 +562,7 @@ export class SessionManager {
     const managed = this.mustGet(sessionId);
     if (!managed.process) throw new Error(`Stale session must be attached before it can be terminated: ${sessionId}`);
     managed.saveCloseRequestIds.clear();
+    managed.promptSendSequence = undefined;
     managed.deleteAfterSaveRequestId = undefined;
     managed.process.kill();
     managed.summary = { ...managed.summary, status: "exited", updatedAt: new Date().toISOString() };
@@ -467,6 +659,7 @@ export class SessionManager {
     }
 
     managed.saveCloseRequestIds.clear();
+    managed.promptSendSequence = undefined;
     managed.deleteAfterSaveRequestId = undefined;
     managed.clients.clear();
     managed.process?.dispose();
@@ -581,6 +774,7 @@ export class SessionManager {
       sessionIds.push(sessionId);
       managed.clients.clear();
       managed.saveCloseRequestIds.clear();
+      managed.promptSendSequence = undefined;
       managed.deleteAfterSaveRequestId = undefined;
       managed.process?.dispose();
       managed.process = null;
@@ -603,6 +797,7 @@ export class SessionManager {
     for (const managed of this.sessions.values()) {
       managed.clients.clear();
       managed.saveCloseRequestIds.clear();
+      managed.promptSendSequence = undefined;
       managed.deleteAfterSaveRequestId = undefined;
       const process = managed.process;
       if (!process) continue;
@@ -635,7 +830,10 @@ export class SessionManager {
       hosts: this.options.hostRegistry.list(),
       sessions: this.list(),
       resumeMemory: this.listResumeMemory(),
-      maxLiveSessions: this.maxLiveSessions
+      maxLiveSessions: this.maxLiveSessions,
+      promptThresholds: this.promptThresholds,
+      codexContext: unavailableCodexContext(),
+      terminalLayout: this.terminalLayout
     };
   }
 
@@ -708,6 +906,7 @@ export class SessionManager {
           explicitSessionName: normalizeResumeSessionName(row.name),
           saveCloseSequence: undefined,
           saveCloseRequestIds: new Set(),
+          promptSendSequence: undefined,
           deleteAfterSaveRequestId: undefined,
           resumeMemory: undefined,
           lastSize: undefined
@@ -740,6 +939,37 @@ export class SessionManager {
     process.onExit((exit) => {
       this.handleProcessExit(managed, process, exit);
     });
+  }
+
+  private async runPromptSendSequence(
+    managed: ManagedSession,
+    normalizedData: string,
+    totalBytes: number,
+    input: SendPromptInput
+  ): Promise<void> {
+    const process = managed.process;
+    if (!process) throw promptSendError("Attach this session before sending a prompt.", "not-attached");
+
+    let sentBytes = 0;
+    const write = (data: string) => {
+      if (managed.process !== process) throw promptSendError("Session closed while sending prompt.", "session-closed");
+      process.write(data);
+    };
+
+    if (input.bracketedPaste) write("\x1b[200~");
+
+    for (const chunk of utf8StringChunks(normalizedData, this.promptPaste.chunkBytes)) {
+      write(chunk);
+      sentBytes += Buffer.byteLength(chunk, "utf8");
+      input.onProgress?.({ sentBytes, totalBytes });
+      if (this.promptPaste.chunkDelayMs > 0 && sentBytes < totalBytes) {
+        await delay(this.promptPaste.chunkDelayMs);
+      }
+    }
+
+    if (input.bracketedPaste) write("\x1b[201~");
+    if (input.pressEnter) write("\r");
+    input.onProgress?.({ sentBytes: totalBytes, totalBytes });
   }
 
   private async runSaveCloseSequence(managed: ManagedSession, actor: string): Promise<void> {
@@ -805,6 +1035,7 @@ export class SessionManager {
   private handleProcessExit(managed: ManagedSession, process: TerminalProcess, exit: { exitCode: number | null; signal: string | null }): void {
     if (managed.process !== process) return;
     managed.process = null;
+    managed.promptSendSequence = undefined;
     const status = exit.exitCode === 0 ? "exited" : "error";
     const memory = this.captureResumeOnExit(managed, exit.exitCode);
     const resumeStatus =
@@ -882,7 +1113,8 @@ export class SessionManager {
           rows: input.size.rows,
           mode: input.mode,
           ...(resume === undefined ? {} : { resume }),
-          localPathExtra: this.options.localPathExtra ?? ""
+          localPathExtra: this.options.localPathExtra ?? "",
+          ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui })
         });
       }
       return new SshTmuxCodexProcess({
@@ -893,6 +1125,7 @@ export class SessionManager {
           rows: input.size.rows,
           sshBatchMode: input.sshBatchMode,
           mode: input.mode,
+          ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui }),
           ...(resume === undefined ? {} : { resume })
         });
     }
@@ -1111,6 +1344,61 @@ export class SessionManager {
 
 function isCodexTmuxAdapter(adapter: SessionSummary["adapter"]): boolean {
   return adapter === "ssh-tmux-codex" || adapter === "local-tmux-codex";
+}
+
+function assertCanAcceptPrompt(managed: ManagedSession, normalizedData: string, byteCount: number, maxBytes: number): void {
+  if (!managed.process) throw promptSendError("Attach this session before sending a prompt.", "not-attached");
+  if (managed.summary.status === "detached" || managed.summary.status === "stale") {
+    throw promptSendError("Attach this session before sending a prompt.", "not-attached");
+  }
+  if (managed.summary.status === "saving-resume") {
+    throw promptSendError("Session is already saving resume memory.", "saving-resume");
+  }
+  if (managed.summary.status === "exited" || managed.summary.status === "deleted") {
+    throw promptSendError("Session is not running.", "not-running");
+  }
+  if (managed.summary.status === "error") {
+    throw promptSendError("Session is in an error state and cannot accept input.", "error-state");
+  }
+  if (byteCount === 0 || normalizedData.trim().length === 0) throw promptSendError("Prompt data is required.", "empty-data");
+  if (byteCount > maxBytes) throw promptSendError(`Prompt data exceeds ${maxBytes} bytes.`, "too-large");
+}
+
+function* utf8StringChunks(value: string, maxBytes: number): Generator<string> {
+  let chunk = "";
+  let chunkBytes = 0;
+
+  for (const char of value) {
+    if (char === "\u0000") throw promptSendError("Prompt data cannot contain null bytes.", "null-byte");
+    const charBytes = Buffer.byteLength(char, "utf8");
+    if (chunk && chunkBytes + charBytes > maxBytes) {
+      yield chunk;
+      chunk = "";
+      chunkBytes = 0;
+    }
+    chunk += char;
+    chunkBytes += charBytes;
+  }
+
+  if (chunk) yield chunk;
+}
+
+function lineCountForPrompt(value: string): number {
+  if (value.length === 0) return 0;
+  return value.split("\n").length;
+}
+
+function promptSendError(message: string, category: string): Error {
+  const error = new Error(message);
+  (error as Error & { category?: string }).category = category;
+  return error;
+}
+
+function promptSendErrorCategory(error: unknown): string {
+  if (error && typeof error === "object" && typeof (error as { category?: unknown }).category === "string") {
+    return (error as { category: string }).category;
+  }
+  return "unknown";
 }
 
 function safeResumeMemoryForClient(memory: CodexResumeMemory): CodexResumeMemory {

@@ -20,6 +20,7 @@ import {
   buildLocalTmuxCodexArgs,
   buildLocalTmuxSendKeysArgs
 } from "../src/sessions/adapters/LocalTmuxCodexAdapter.js";
+import { applyCodexTuiLaunchOverrides } from "../src/sessions/codexTuiConfig.js";
 import {
   assertSafeHostAddress,
   assertSafeSlug,
@@ -110,7 +111,7 @@ test("codex command is parsed as safe argv, not raw shell", () => {
 test("remote tmux command quotes cwd, tmux name, and codex argv", () => {
   const cwd = "/home/you/projects/app";
   const tmuxName = sanitizeTmuxName("Dev.Box:Name With Spaces");
-  const codexArgv = ["codex", "--profile", "qa"].map((part) => shellQuote(part)).join(" ");
+  const codexArgv = ["codex", "--profile", "qa", "-c", "tui.animations=false", "-c", "tui.pet=\"disabled\""].map((part) => shellQuote(part)).join(" ");
   const inner = `cd ${shellQuote(cwd)} && exec ${codexArgv}`;
 
   assert.equal(
@@ -131,6 +132,8 @@ test("remote tmux command appends validated resume arg when provided", () => {
   assert.equal(command.includes("codex"), true);
   assert.equal(command.includes("--profile"), true);
   assert.equal(command.includes("qa"), true);
+  assert.equal(command.includes("tui.animations=false"), true);
+  assert.equal(command.includes('tui.pet="disabled"'), true);
   assert.equal(command.includes("resume"), true);
   assert.equal(command.includes("test-session-123"), true);
   assert.throws(
@@ -148,6 +151,8 @@ test("remote tmux command uses codex resume --last for last-in-cwd strategy", ()
   );
 
   assert.match(command, /^tmux new-session -A -s /);
+  assert.equal(command.includes("tui.animations=false"), true);
+  assert.equal(command.includes('tui.pet="disabled"'), true);
   assert.equal(command.includes("resume"), true);
   assert.equal(command.includes("--last"), true);
   assert.equal(command.includes("test-session-123"), false);
@@ -162,7 +167,7 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
   });
   assert.deepEqual(fresh.slice(0, 4), ["new-session", "-A", "-s", "codex-mux-local-app"]);
   assert.match(fresh.at(-1) ?? "", /^cd /);
-  assert.match(fresh.at(-1) ?? "", /&& exec '.+codex' '--profile' 'qa'$/);
+  assert.match(fresh.at(-1) ?? "", /&& exec '.+codex' '--profile' 'qa' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"'$/);
   assert.equal(fresh.join(" ").includes("ssh"), false);
 
   const last = buildLocalTmuxCodexArgs({
@@ -172,7 +177,7 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
     mode: "create-or-attach",
     resume: { strategy: "last-in-cwd" }
   });
-  assert.match(last.at(-1) ?? "", /'.+codex' 'resume' '--last'$/);
+  assert.match(last.at(-1) ?? "", /'.+codex' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"' 'resume' '--last'$/);
 
   const sessionId = buildLocalTmuxCodexArgs({
     cwd: "/Users/you/Projects/app",
@@ -181,7 +186,7 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
     mode: "create-or-attach",
     resume: { strategy: "session-id", resumeArg: "test-session-123" }
   });
-  assert.match(sessionId.at(-1) ?? "", /'.+codex' 'resume' 'test-session-123'$/);
+  assert.match(sessionId.at(-1) ?? "", /'.+codex' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"' 'resume' 'test-session-123'$/);
   assert.throws(
     () => buildLocalTmuxCodexArgs({
       cwd: "/Users/you/Projects/app",
@@ -191,6 +196,25 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
       resume: { strategy: "session-id", resumeArg: "abc;rm" }
     }),
     /Unsafe Codex resume arg/
+  );
+});
+
+test("Codex TUI launch overrides disable animations and pet by default with explicit opt-back", () => {
+  assert.deepEqual(
+    applyCodexTuiLaunchOverrides(["codex"]),
+    ["codex", "-c", "tui.animations=false", "-c", "tui.pet=\"disabled\""]
+  );
+  assert.deepEqual(
+    applyCodexTuiLaunchOverrides(["codex"], { animations: "inherit", pet: "inherit" }),
+    ["codex"]
+  );
+  assert.deepEqual(
+    applyCodexTuiLaunchOverrides(["codex"], { animations: "true", pet: "classic-pet" }),
+    ["codex", "-c", "tui.animations=true", "-c", "tui.pet=\"classic-pet\""]
+  );
+  assert.throws(
+    () => applyCodexTuiLaunchOverrides(["codex"], { animations: "false", pet: "bad pet" }),
+    /CODEX_MUX_CODEX_TUI_PET/
   );
 });
 

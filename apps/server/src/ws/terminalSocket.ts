@@ -4,7 +4,7 @@ import type { RawData } from "ws";
 import type { ClientToServerMessage, HostDiagnosticResult, ServerToClientMessage } from "@codex-mux/shared/protocol";
 import { isTerminalSize } from "@codex-mux/shared/protocol";
 import type { OwnerTokenAuth } from "../auth/ownerToken.js";
-import type { SessionManager } from "../sessions/SessionManager.js";
+import { SavedSpecificationReferenceSendError, type SessionManager } from "../sessions/SessionManager.js";
 import { toErrorMessage } from "../utils/assert.js";
 
 export interface TerminalSocketOptions {
@@ -12,11 +12,13 @@ export interface TerminalSocketOptions {
   sessionManager: SessionManager;
   publicOrigin: string;
   maxInputBytes: number;
+  maxPromptPasteBytes?: number;
   logger?: Pick<Console, "debug" | "warn">;
 }
 
 export function createTerminalSocketServer(options: TerminalSocketOptions): WebSocketServer {
-  const maxPayload = Math.max(options.maxInputBytes + 8192, 64 * 1024);
+  const maxPromptPasteBytes = options.maxPromptPasteBytes ?? 200 * 1024;
+  const maxPayload = Math.max(options.maxInputBytes + 8192, maxPromptPasteBytes + 8192, 64 * 1024);
   const wss = new WebSocketServer({ noServer: true, maxPayload });
   const logger = options.logger ?? console;
 
@@ -30,7 +32,10 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
 
     const handleMessage = async (raw: RawData) => {
       try {
-        const message = parseClientMessage(raw, { maxInputBytes: options.maxInputBytes });
+        const message = parseClientMessage(raw, {
+          maxInputBytes: options.maxInputBytes,
+          maxPromptPasteBytes
+        });
         switch (message.type) {
           case "createSession": {
             if (!message.skipPreflight) {
@@ -72,6 +77,81 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
           }
           case "input":
             options.sessionManager.write(message.sessionId, message.data);
+            break;
+          case "sendPrompt":
+            try {
+              await options.sessionManager.sendPrompt({
+                sessionId: message.sessionId,
+                data: message.data,
+                pressEnter: message.pressEnter,
+                bracketedPaste: message.bracketedPaste,
+                actor: "local-owner",
+                onProgress: (progress) => {
+                  send({
+                    type: "promptSendProgress",
+                    requestId: message.requestId,
+                    sessionId: message.sessionId,
+                    sentBytes: progress.sentBytes,
+                    totalBytes: progress.totalBytes
+                  });
+                }
+              });
+              send({
+                type: "promptSendResult",
+                requestId: message.requestId,
+                sessionId: message.sessionId,
+                ok: true,
+                message: "Prompt sent."
+              });
+            } catch (error) {
+              send({
+                type: "promptSendResult",
+                requestId: message.requestId,
+                sessionId: message.sessionId,
+                ok: false,
+                message: toErrorMessage(error),
+                ...(error instanceof SavedSpecificationReferenceSendError ? { savedSpecification: error.savedSpecification } : {})
+              });
+            }
+            break;
+          case "savePromptSpecificationAndSendReference":
+            try {
+              const savedSpecification = await options.sessionManager.savePromptSpecificationAndSendReference({
+                sessionId: message.sessionId,
+                data: message.data,
+                destinationDirectory: message.destinationDirectory,
+                filename: message.filename,
+                referenceInstruction: message.referenceInstruction,
+                pressEnter: message.pressEnter,
+                bracketedPaste: message.bracketedPaste,
+                actor: "local-owner",
+                onProgress: (progress) => {
+                  send({
+                    type: "promptSendProgress",
+                    requestId: message.requestId,
+                    sessionId: message.sessionId,
+                    sentBytes: progress.sentBytes,
+                    totalBytes: progress.totalBytes
+                  });
+                }
+              });
+              send({
+                type: "promptSendResult",
+                requestId: message.requestId,
+                sessionId: message.sessionId,
+                ok: true,
+                message: `Specification saved to ${savedSpecification.relativePath}; reference prompt sent.`,
+                savedSpecification
+              });
+            } catch (error) {
+              send({
+                type: "promptSendResult",
+                requestId: message.requestId,
+                sessionId: message.sessionId,
+                ok: false,
+                message: toErrorMessage(error)
+              });
+            }
             break;
           case "resize":
             options.sessionManager.resize(message.sessionId, message.size);
@@ -193,6 +273,7 @@ function isLoopbackHttpOrigin(origin: string): boolean {
 
 interface ClientMessageLimits {
   maxInputBytes: number;
+  maxPromptPasteBytes?: number;
 }
 
 export interface InvalidResizeMessage {
@@ -249,6 +330,47 @@ export function parseClientMessage(raw: RawData | string, limits: ClientMessageL
         type: "input",
         sessionId: parsed.sessionId,
         data: parsed.data
+      };
+    case "sendPrompt":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
+      if (typeof parsed.data !== "string") throw new Error("data is required");
+      if (typeof parsed.pressEnter !== "boolean") throw new Error("pressEnter must be a boolean");
+      if (typeof parsed.bracketedPaste !== "boolean") throw new Error("bracketedPaste must be a boolean");
+      const maxPromptPasteBytes = limits.maxPromptPasteBytes ?? 200 * 1024;
+      if (Buffer.byteLength(parsed.data, "utf8") > maxPromptPasteBytes) {
+        throw new Error(`prompt data exceeds ${maxPromptPasteBytes} bytes`);
+      }
+      return {
+        type: "sendPrompt",
+        requestId: parsed.requestId,
+        sessionId: parsed.sessionId,
+        data: parsed.data,
+        pressEnter: parsed.pressEnter,
+        bracketedPaste: parsed.bracketedPaste
+      };
+    case "savePromptSpecificationAndSendReference":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");
+      if (typeof parsed.data !== "string") throw new Error("data is required");
+      if (typeof parsed.destinationDirectory !== "string") throw new Error("destinationDirectory is required");
+      if (typeof parsed.filename !== "string") throw new Error("filename is required");
+      if (typeof parsed.referenceInstruction !== "string") throw new Error("referenceInstruction is required");
+      if (typeof parsed.pressEnter !== "boolean") throw new Error("pressEnter must be a boolean");
+      if (typeof parsed.bracketedPaste !== "boolean") throw new Error("bracketedPaste must be a boolean");
+      if (Buffer.byteLength(parsed.data, "utf8") > (limits.maxPromptPasteBytes ?? 200 * 1024)) {
+        throw new Error(`prompt data exceeds ${limits.maxPromptPasteBytes ?? 200 * 1024} bytes`);
+      }
+      return {
+        type: "savePromptSpecificationAndSendReference",
+        requestId: parsed.requestId,
+        sessionId: parsed.sessionId,
+        data: parsed.data,
+        destinationDirectory: parsed.destinationDirectory,
+        filename: parsed.filename,
+        referenceInstruction: parsed.referenceInstruction,
+        pressEnter: parsed.pressEnter,
+        bracketedPaste: parsed.bracketedPaste
       };
     case "resize":
       if (typeof parsed.sessionId !== "string") throw new Error("sessionId is required");

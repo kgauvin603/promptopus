@@ -155,6 +155,41 @@ export function isProcessAlive(pid) {
   }
 }
 
+export function getProcessCommand(pid) {
+  const result = spawnSync("ps", ["-o", "command=", "-p", String(pid)], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  if (result.status !== 0) return "";
+  return result.stdout.trim();
+}
+
+export function isSafeCodexMuxProcess(root, pid, command = getProcessCommand(pid)) {
+  if (!command) return false;
+  const paths = runtimePaths(root);
+  return command.includes(paths.serverEntry) || (command.includes("codex-mux") && command.includes(root));
+}
+
+export function inspectPort(root, port, options = {}) {
+  if (options.portInspector) return options.portInspector(port);
+  const result = spawnSync("lsof", [`-tiTCP:${port}`, "-sTCP:LISTEN"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  const pids = result.stdout
+    .split(/\s+/)
+    .map((value) => Number.parseInt(value, 10))
+    .filter((value) => Number.isSafeInteger(value) && value > 0);
+  const pid = pids[0] ?? null;
+  const command = pid ? getProcessCommand(pid) : "";
+  return {
+    occupied: pid !== null,
+    pid,
+    command,
+    safeCodexMux: pid !== null && isSafeCodexMuxProcess(root, pid, command)
+  };
+}
+
 export function cleanupRuntimeFiles(root) {
   const paths = runtimePaths(root);
   for (const filePath of [paths.pidFile, paths.urlFile, paths.startedAtFile]) {
@@ -168,14 +203,32 @@ export async function startLocal(root, options = {}) {
   const paths = ensureRuntimeDirs(root);
   assertStartPrerequisites(root);
 
-  const existingPid = readPid(paths.pidFile);
   const url = localUrl(root);
+  const port = Number(new URL(url).port || DEFAULT_PORT);
+  const existingPid = readPid(paths.pidFile);
+  const portStatus = inspectPort(root, port, options);
+  if (portStatus.occupied) {
+    const expectedPid = existingPid !== null && portStatus.pid === existingPid;
+    const healthy = await isHealthy(url, options.fetchImpl ?? fetch, expectedPid);
+    const identifiedCodexMux = portStatus.safeCodexMux || expectedPid;
+    if (healthy && identifiedCodexMux) {
+      fs.writeFileSync(paths.pidFile, `${portStatus.pid}\n`, { encoding: "utf8", mode: 0o600 });
+      fs.writeFileSync(paths.urlFile, `${url}\n`, { encoding: "utf8", mode: 0o600 });
+      log("codex-mux is already running and healthy.");
+      log(`PID: ${portStatus.pid}`);
+      printRuntimeSummary(root, log);
+      return { status: "already-running", pid: portStatus.pid, url };
+    }
+    throw new Error(portInUseMessage(port, portStatus, "local:start cannot safely start a second backend."));
+  }
+
   if (existingPid && isProcessAlive(existingPid)) {
-    fs.writeFileSync(paths.urlFile, `${url}\n`, { encoding: "utf8", mode: 0o600 });
-    log(`codex-mux is already running.`);
-    log(`PID: ${existingPid}`);
-    printRuntimeSummary(root, log);
-    return { status: "already-running", pid: existingPid, url };
+    const command = getProcessCommand(existingPid);
+    if (isSafeCodexMuxProcess(root, existingPid, command)) {
+      throw new Error(`PID file points to codex-mux PID ${existingPid}, but port ${port} is not healthy. Run npm run local:restart or inspect .local/logs/codex-mux.err.log.`);
+    }
+    cleanupRuntimeFiles(root);
+    throw new Error(`Removed stale codex-mux PID file because PID ${existingPid} is not this app. Port ${port} is free; run npm run local:start again.`);
   }
   if (existingPid) cleanupRuntimeFiles(root);
 
@@ -200,7 +253,7 @@ export async function startLocal(root, options = {}) {
         CODEX_MUX_REPO_ROOT: root,
         NODE_ENV: "production",
         CODEX_MUX_HOST: "127.0.0.1",
-        CODEX_MUX_PORT: String(new URL(url).port || DEFAULT_PORT),
+        CODEX_MUX_PORT: String(port),
         CODEX_MUX_PUBLIC_ORIGIN: url,
         CODEX_MUX_ALLOW_NON_LOOPBACK: "false"
       }
@@ -225,6 +278,11 @@ export async function startLocal(root, options = {}) {
         // Best effort cleanup after failed startup.
       }
     }
+    cleanupRuntimeFiles(root);
+    const failedPortStatus = inspectPort(root, port, options);
+    if (failedPortStatus.occupied) {
+      throw new Error(portInUseMessage(port, failedPortStatus, "local:start did not claim startup success because /healthz did not succeed."));
+    }
     throw error;
   }
 
@@ -237,33 +295,51 @@ export async function startLocal(root, options = {}) {
 export async function stopLocal(root, options = {}) {
   const log = options.log ?? console.log;
   const paths = ensureRuntimeDirs(root);
+  const url = localUrl(root);
+  const port = Number(new URL(url).port || DEFAULT_PORT);
   const pid = readPid(paths.pidFile);
-  if (!pid || !isProcessAlive(pid)) {
+  const initialPortStatus = inspectPort(root, port, options);
+  if (pid && isProcessAlive(pid)) {
+    const command = getProcessCommand(pid);
+    const expectedHealthyBackend = initialPortStatus.pid === pid && await isHealthy(url, options.fetchImpl ?? fetch, true);
+    if (!isSafeCodexMuxProcess(root, pid, command) && !expectedHealthyBackend) {
+      cleanupRuntimeFiles(root);
+      log(`Removed stale codex-mux PID file. PID ${pid} is running but is not this app.`);
+    } else {
+      log(`Stopping codex-mux PID ${pid}. Normal stop is detach-only and preserves local state.`);
+      await terminateCodexMuxPid(pid, options, log);
+    }
+  } else {
     cleanupRuntimeFiles(root);
-    log("codex-mux is not running. Removed stale runtime PID files if present.");
-    return { status: "not-running", pid };
+    log("codex-mux PID file was stale or absent. Removed stale runtime PID files if present.");
   }
 
-  log(`Stopping codex-mux PID ${pid}. Normal stop is detach-only and preserves local state.`);
-  sendSignal(pid, "SIGINT");
-  if (!(await waitForExit(pid, options.graceMs ?? STOP_GRACE_MS))) {
-    log("Graceful SIGINT timed out; sending SIGTERM to the local backend process.");
-    sendSignal(pid, "SIGTERM");
-  }
-  if (isProcessAlive(pid) && !(await waitForExit(pid, options.termMs ?? STOP_TERM_MS))) {
-    log("SIGTERM timed out; sending SIGKILL to the local backend process only.");
-    sendSignal(pid, "SIGKILL");
-    await waitForExit(pid, 2_000);
+  const portStatus = inspectPort(root, port, options);
+  if (portStatus.occupied) {
+    if (portStatus.safeCodexMux && options.terminateSafePortProcess !== false) {
+      log(`Port ${port} is still occupied by codex-mux PID ${portStatus.pid}; stopping that safe local process.`);
+      await terminateCodexMuxPid(portStatus.pid, options, log);
+    } else {
+      const message = portInUseMessage(port, portStatus, "local:stop will not kill an unrelated listener.");
+      log(message);
+      return { status: "port-occupied", pid: portStatus.pid };
+    }
   }
 
   cleanupRuntimeFiles(root);
   log("codex-mux stopped. Persistent state was not removed.");
-  return { status: "stopped", pid };
+  return { status: pid ? "stopped" : "not-running", pid };
 }
 
 export async function restartLocal(root, options = {}) {
-  await stopLocal(root, options);
-  return startLocal(root, options);
+  const stopped = await stopLocal(root, options);
+  if (stopped.status === "port-occupied") {
+    throw new Error("local:restart failed because the configured port is still occupied by a process that was not safe to terminate.");
+  }
+  const result = await startLocal(root, options);
+  const log = options.log ?? console.log;
+  log(`local:restart complete: ${result.status} at ${result.url}`);
+  return result;
 }
 
 export async function saveStopLocal(root, options = {}) {
@@ -408,12 +484,50 @@ export function readRuntimeUrl(root) {
   return value.startsWith("http://127.0.0.1:") ? value : null;
 }
 
+async function isHealthy(url, fetchImpl, allowLegacyCodexMuxHealth = false) {
+  try {
+    const response = await fetchImpl(`${url}/healthz`);
+    if (!response.ok) return false;
+    const body = await response.json().catch(() => null);
+    return body?.ok === true && (body?.app === "codex-mux" || allowLegacyCodexMuxHealth);
+  } catch {
+    return false;
+  }
+}
+
+async function terminateCodexMuxPid(pid, options, log) {
+  sendSignal(pid, "SIGINT");
+  if (!(await waitForExit(pid, options.graceMs ?? STOP_GRACE_MS))) {
+    log("Graceful SIGINT timed out; sending SIGTERM to the local backend process.");
+    sendSignal(pid, "SIGTERM");
+  }
+  if (isProcessAlive(pid) && !(await waitForExit(pid, options.termMs ?? STOP_TERM_MS))) {
+    log("SIGTERM timed out; sending SIGKILL to the local backend process only.");
+    sendSignal(pid, "SIGKILL");
+    await waitForExit(pid, 2_000);
+  }
+}
+
+function portInUseMessage(port, status, context) {
+  const owner = status.pid ? `PID ${status.pid}` : "an unknown process";
+  const kind = status.safeCodexMux ? "a codex-mux process that is not healthy" : "a process that was not identified as this codex-mux backend";
+  return [
+    `Port ${port} is already in use by ${owner}, ${kind}.`,
+    context,
+    `Inspect it with: lsof -nP -iTCP:${port} -sTCP:LISTEN`,
+    "If it is a stale local codex-mux process, run npm run local:stop or terminate that PID after confirming it is safe."
+  ].join("\n");
+}
+
 async function waitForHealth(url, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`${url}/healthz`);
-      if (response.ok) return;
+      if (response.ok) {
+        const body = await response.json().catch(() => null);
+        if (body?.ok === true && body?.app === "codex-mux") return;
+      }
     } catch {
       // Retry until the backend is listening.
     }

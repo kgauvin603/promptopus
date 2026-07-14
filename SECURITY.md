@@ -165,6 +165,18 @@ Local Codex sessions can inspect or modify files that the macOS user account can
 
 Local cwd allowlisting reduces accidental broad filesystem access, but it is not a sandbox. A local Codex session runs with the same macOS user permissions as codex-mux. Local session preflight checks the exact cwd, allowlist, `node-pty`, local `tmux`, and local Codex before creating a terminal card, and it uses a server-side safe PATH plus optional `CODEX_MUX_LOCAL_PATH_EXTRA` instead of accepting browser-provided commands.
 
+Promptopus-managed Codex sessions apply TUI defaults through Codex CLI `-c` launch overrides. They disable animations and select the Codex-supported disabled pet value by default, but they do not modify global `~/.codex/config.toml` or unrelated Codex preferences. Advanced users can set `CODEX_MUX_CODEX_TUI_ANIMATIONS=inherit` or `CODEX_MUX_CODEX_TUI_PET=inherit` to defer to their normal Codex config.
+
+## Large Prompt Handling
+
+`Send prompt` content is transient inside codex-mux. The browser does not store prompt bodies in localStorage, and the backend must not log or persist prompt bodies. Audit entries record metadata only: session ID, byte count, line count, bracketed-paste setting, Enter setting, success/failure, and an error category on failure.
+
+Prompt content is still sent to the Codex CLI running inside the managed terminal session. Treat it as content provided to Codex; it may appear in Codex history, model/provider telemetry governed by Codex configuration, terminal output, or files Codex creates.
+
+Prompt token counts are estimates. codex-mux does not currently receive authoritative context-window usage from the Codex CLI terminal adapter, so the UI reports context remaining as unavailable unless a future adapter supplies reliable metadata. The warning system must not fabricate context totals.
+
+`Save to project and send reference` intentionally persists the full prompt in the selected local Mac project. The backend supports this only for `local-tmux-codex` targets, validates the selected cwd against the server-side allowlist, resolves the destination path, rejects traversal and control characters, creates only project-internal directories, avoids overwriting by allocating a unique name, and verifies the final file before sending a reference prompt. The saved file may contain sensitive task details, so treat `.codex/specifications/` or any configured prompt-spec directory as project source material. Delete saved specification files manually from the project when they are no longer needed.
+
 ## Backups
 
 Back up `.env.local`, `config/hosts.local.json`, `config/ssh-keys.local.json`, `.local/state/codex-mux.sqlite`, `.local/audit/audit.jsonl`, and any managed private keys under `.local/ssh-keys` only to storage with the same sensitivity as your SSH keys. Do not put these files in git or shared cloud folders unless the backup is explicitly encrypted and access-controlled.
