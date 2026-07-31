@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
-import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, TerminalLayoutConfiguration, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, SessionUsageSummary, TerminalLayoutConfiguration, TerminalSize } from "@codex-mux/shared/protocol";
 import type { ConnectionState, SendPromptInput } from "../hooks/useTerminalSocket.js";
 import type { PromptSendStatus } from "../hooks/useTerminalSocket.js";
 import { TerminalPane } from "./TerminalPane.js";
@@ -19,6 +19,8 @@ interface Props {
   promptThresholds: PromptThresholdConfiguration;
   terminalLayout: TerminalLayoutConfiguration;
   codexContext: CodexContextStatus;
+  usageBySessionId: Record<string, SessionUsageSummary>;
+  usageStale: boolean;
   promptSendStatuses: Record<string, PromptSendStatus>;
   onDelete(sessionId: string, mode: "delete-card" | "save-close-delete"): void;
   onForgetResume(input: { hostId: string; cwd: string; sessionName: string }): void;
@@ -141,6 +143,8 @@ export function TerminalGrid(props: Props) {
       onSendPrompt={props.onSendPrompt}
       promptThresholds={props.promptThresholds}
       codexContext={props.codexContext}
+      usage={props.usageBySessionId[session.id]}
+      usageStale={props.usageStale}
       promptSendStatus={props.promptSendStatuses[session.id] ?? { state: "idle" }}
       onDelete={props.onDelete}
       onForgetResume={props.onForgetResume}

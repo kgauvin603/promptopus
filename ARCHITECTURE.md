@@ -41,6 +41,16 @@ Prompt safety is split across small modules:
 - `CodexContextStatus` is carried in the shared protocol. It is currently `unavailable` for terminal adapters because the Codex CLI does not expose reliable context usage through the app's terminal path.
 - `SpecificationFileService` performs server-side project-root validation, atomic-ish local file writes, duplicate filename allocation, and file verification before any reference prompt is sent.
 
+Usage telemetry is isolated behind `CodexUsageTelemetry`. It consumes structured Codex App Server method payloads, not terminal text:
+
+- `thread/tokenUsage/updated` updates context usage by stable Codex thread id.
+- `turn/completed` increments completed turn counts by thread id and deduplicates turn ids across reconnects.
+- `account/usage/read` normalizes dashboard account token usage when an App Server transport/provider is available.
+
+When `PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY=true`, each fresh local tmux session gets a private `127.0.0.1` Codex App Server and a separate loopback proxy endpoint. The Codex TUI uses `--remote` against the proxy; the proxy forwards the TUI's one structured connection while observing its notifications. This is necessary because App Server turn notifications are scoped to the TUI-owned WebSocket and a second observer cannot resume that in-memory rollout. The first `thread/started` event maps the stable thread ID to the Promptopus session. The App Server and proxy stop only when that managed local session is killed or deleted; browser detach/disconnect leaves them running. SSH telemetry is intentionally out of scope.
+
+The frontend receives a sanitized `UsageMetricsSnapshot` in `hello` and `usageMetricsUpdated`. If structured telemetry is unavailable, the UI displays `Unavailable` and does not estimate missing context or account values. Cached values are marked stale while the WebSocket is disconnected.
+
 Terminal layout is a frontend concern carried in the `hello` protocol as `TerminalLayoutConfiguration`. The backend validates `PROMPTOPUS_TERMINAL_HEIGHT`, `PROMPTOPUS_TERMINAL_MAX_HEIGHT`, and `PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS`; the React workbench applies them as CSS variables. xterm.js owns terminal scrollback inside a bounded viewport, while `FitAddon` and `ResizeObserver` keep rows/columns synchronized with the backend PTY. Page-level terminal output scrolling is intentionally avoided.
 
 ## Adapter boundary
@@ -52,6 +62,7 @@ Terminal layout is a frontend concern carried in the `hello` protocol as `Termin
 - `kill()`
 - `onData(callback)`
 - `onExit(callback)`
+- optional `onStructuredEvent(callback)` for Codex App Server telemetry and other structured session events
 
 This keeps the UI and WebSocket layer independent of whether the process is mock, SSH/tmux, local PTY, or Codex app-server.
 

@@ -6,8 +6,9 @@ import { normalizeLocalPath, parseCodexCommand, sanitizeTmuxName, shellQuote } f
 import type { CodexTuiLaunchConfig } from "../codexTuiConfig.js";
 import { applyCodexTuiLaunchOverrides } from "../codexTuiConfig.js";
 import { parseSafeResumeArg } from "../codexResume.js";
-import type { TerminalExit, TerminalProcess } from "../TerminalProcess.js";
+import type { StructuredProcessEvent, TerminalExit, TerminalProcess } from "../TerminalProcess.js";
 import type { CodexResumeLaunch, SshTmuxStartMode } from "./SshTmuxCodexAdapter.js";
+import { startLocalAppServerTelemetry } from "../../telemetry/LocalAppServerTelemetry.js";
 
 type SaveCloseCommand = "/quit" | "/exit";
 
@@ -46,11 +47,13 @@ export interface LocalTmuxCodexOptions {
   resume?: CodexResumeLaunch;
   localPathExtra?: string;
   codexTui?: CodexTuiLaunchConfig;
+  telemetry?: { sessionId: string };
 }
 
 export class LocalTmuxCodexProcess implements TerminalProcess {
   private readonly dataCallbacks = new Set<(data: string) => void>();
   private readonly exitCallbacks = new Set<(exit: TerminalExit) => void>();
+  private readonly structuredEventCallbacks = new Set<(event: StructuredProcessEvent) => void>();
   private terminalProcess: RuntimeTerminalProcess | undefined;
   private bufferedWrites: string[] = [];
   private pendingResize: { cols: number; rows: number } | undefined;
@@ -114,6 +117,10 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
     this.exitCallbacks.add(callback);
   }
 
+  onStructuredEvent(callback: (event: StructuredProcessEvent) => void): void {
+    this.structuredEventCallbacks.add(callback);
+  }
+
   private async start(): Promise<void> {
     try {
       const nodePty = (await import("node-pty")) as unknown as NodePtyModule;
@@ -128,6 +135,19 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
       };
       if (this.options.resume) launchOptions.resume = this.options.resume;
       if (this.options.codexTui) launchOptions.codexTui = this.options.codexTui;
+      if (this.options.telemetry && this.options.mode !== "attach-existing" && this.options.resume === undefined) {
+        try {
+          const telemetry = await startLocalAppServerTelemetry({
+            sessionId: this.options.telemetry.sessionId,
+            cwd: normalizeLocalPath(this.options.cwd),
+            onEvent: (event) => this.emitStructuredEvent(event),
+            onState: (state, reason) => this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/state", summary: "Telemetry state", details: { state, reason } })
+          });
+          launchOptions.remoteEndpoint = telemetry.endpoint;
+        } catch {
+          // Direct tmux launch remains the safe fallback when App Server startup fails.
+        }
+      }
       const args = buildLocalTmuxCodexArgs(launchOptions);
       const launchSize = this.consumePendingResize() ?? { cols: this.options.cols, rows: this.options.rows };
       this.emit(`\x1b[90mlocal tmux: ${tmuxExecutable} ${args.join(" ")}\x1b[0m\r\n`);
@@ -156,6 +176,10 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
 
   private emit(data: string): void {
     for (const callback of this.dataCallbacks) callback(data);
+  }
+
+  private emitStructuredEvent(event: StructuredProcessEvent): void {
+    for (const callback of this.structuredEventCallbacks) callback(event);
   }
 
   private consumePendingResize(): { cols: number; rows: number } | undefined {
@@ -215,10 +239,11 @@ export function buildLocalTmuxCodexArgs(options: {
   resume?: CodexResumeLaunch;
   localPathExtra?: string;
   codexTui?: CodexTuiLaunchConfig;
+  remoteEndpoint?: string;
 }): string[] {
   const safeTmuxName = sanitizeTmuxName(options.tmuxName);
   if (options.mode === "attach-existing") return ["attach-session", "-t", safeTmuxName];
-  return ["new-session", "-A", "-s", safeTmuxName, buildLocalCodexShellCommand(options.cwd, options.codexCommand, options.resume, options.localPathExtra, options.codexTui)];
+  return ["new-session", "-A", "-s", safeTmuxName, buildLocalCodexShellCommand(options.cwd, options.codexCommand, options.resume, options.localPathExtra, options.codexTui, options.remoteEndpoint)];
 }
 
 export function buildLocalTmuxSendKeysArgs(tmuxName: string, command: SaveCloseCommand): string[] {
@@ -234,13 +259,14 @@ export function buildLocalTmuxKillArgs(tmuxName: string): string[] {
   return ["kill-session", "-t", sanitizeTmuxName(tmuxName)];
 }
 
-export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, resume?: CodexResumeLaunch, localPathExtra = "", codexTui?: CodexTuiLaunchConfig): string {
+export function buildLocalCodexShellCommand(cwd: string, codexCommand: string, resume?: CodexResumeLaunch, localPathExtra = "", codexTui?: CodexTuiLaunchConfig, remoteEndpoint?: string): string {
   const normalizedCwd = normalizeLocalPath(cwd);
   const resolvedCodex = resolveCodexCommand(codexCommand, localPathExtra);
   const codexArgv = applyCodexTuiLaunchOverrides(
     resolvedCodex ? [resolvedCodex.executable, ...resolvedCodex.args] : parseCodexCommand(codexCommand),
     codexTui
   );
+  if (remoteEndpoint !== undefined) codexArgv.push("--remote", remoteEndpoint);
   if (resume?.strategy === "session-id") {
     const parsed = parseSafeResumeArg(resume.resumeArg);
     if (!parsed) throw new Error("Unsafe Codex resume arg");

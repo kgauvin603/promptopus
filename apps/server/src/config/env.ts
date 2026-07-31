@@ -77,6 +77,9 @@ const EnvSchema = z.object({
   CODEX_MUX_PROMPT_SPEC_EXTENSION: z.string().regex(/^[A-Za-z0-9]{1,12}$/).default("md"),
   CODEX_MUX_CODEX_TUI_ANIMATIONS: z.enum(["false", "true", "inherit"]).default("false"),
   CODEX_MUX_CODEX_TUI_PET: z.string().regex(/^(?:inherit|[A-Za-z0-9_.:-]{1,64})$/).default("disabled"),
+  PROMPTOPUS_USAGE_METRICS_ENABLED: z.enum(["true", "false"]).default("true"),
+  PROMPTOPUS_ACCOUNT_USAGE_REFRESH_MINUTES: z.coerce.number().int().min(1).max(1_440).default(10),
+  PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY: z.enum(["true", "false"]).default("false"),
   PROMPTOPUS_TERMINAL_HEIGHT: cssLengthSchema().default("60vh"),
   PROMPTOPUS_TERMINAL_MAX_HEIGHT: cssLengthSchema().default("760px"),
   PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS: z.enum(["true", "false"]).default("true")
@@ -88,6 +91,9 @@ export type AppEnv = z.infer<typeof EnvSchema> & {
   enableAppServer: boolean;
   enableMockHost: boolean;
   collapseInactiveSessions: boolean;
+  usageMetricsEnabled: boolean;
+  accountUsageRefreshMinutes: number;
+  localAppServerTelemetry: boolean;
   localProjectRoots: string[];
   repoRoot: string;
 };
@@ -112,6 +118,9 @@ export function loadEnv(): AppEnv {
     enableAppServer: parsed.CODEX_MUX_ENABLE_APP_SERVER === "true",
     enableMockHost: parsed.CODEX_MUX_ENABLE_MOCK_HOST === "true",
     collapseInactiveSessions: parsed.PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS === "true",
+    usageMetricsEnabled: parsed.PROMPTOPUS_USAGE_METRICS_ENABLED === "true",
+    accountUsageRefreshMinutes: parsed.PROMPTOPUS_ACCOUNT_USAGE_REFRESH_MINUTES,
+    localAppServerTelemetry: parsed.PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY === "true",
     localProjectRoots: parseLocalProjectRoots(parsed.CODEX_MUX_LOCAL_PROJECT_ROOTS),
     repoRoot
   };

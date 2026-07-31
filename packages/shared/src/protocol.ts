@@ -142,6 +142,17 @@ export interface SessionSummary {
   resumeStrategy?: ResumeStrategy;
   resumeArgPreview?: string;
   displayResumeCommand?: string;
+  telemetry?: SessionTelemetrySummary;
+}
+
+export interface SessionTelemetrySummary {
+  state: "unavailable" | "connecting" | "connected" | "disconnected";
+  threadId?: string;
+  transport?: "local" | "ssh";
+  lastEventAt?: string;
+  failureReason?: string;
+  completedTurns?: number;
+  completedTurnKeys?: string[];
 }
 
 export interface TerminalSize {
@@ -170,6 +181,59 @@ export interface CodexContextStatus {
   remainingTokens?: number;
   percentRemaining?: number;
   source?: string;
+}
+
+export interface SessionContextUsageSummary {
+  state: "available" | "unavailable";
+  threadId?: string;
+  usedTokens?: number;
+  modelContextWindow?: number;
+  usedPercent?: number;
+  updatedAt?: string;
+  source?: string;
+  message?: string;
+}
+
+export interface SessionTurnUsageSummary {
+  state: "available" | "unavailable";
+  completedTurns: number;
+  threadId?: string;
+  updatedAt?: string;
+  source?: string;
+  message?: string;
+}
+
+export interface SessionUsageSummary {
+  sessionId: string;
+  threadId?: string;
+  context: SessionContextUsageSummary;
+  turns: SessionTurnUsageSummary;
+}
+
+export interface AccountUsageSummary {
+  state: "available" | "unavailable" | "loading";
+  label: string;
+  totalTokens?: number;
+  periodLabel?: string;
+  updatedAt?: string;
+  source?: string;
+  message?: string;
+}
+
+export interface UsageMetricsConfiguration {
+  enabled: boolean;
+  accountUsageRefreshMinutes: number;
+  telemetryMethods: {
+    threadTokenUsageUpdated: boolean;
+    turnCompleted: boolean;
+    accountUsageRead: boolean;
+  };
+}
+
+export interface UsageMetricsSnapshot {
+  sessions: Record<string, SessionUsageSummary>;
+  account: AccountUsageSummary;
+  configuration: UsageMetricsConfiguration;
 }
 
 export interface TerminalLayoutConfiguration {
@@ -294,6 +358,10 @@ export type ClientToServerMessage =
       requestId: string;
     }
   | {
+      type: "refreshAccountUsage";
+      requestId: string;
+    }
+  | {
       type: "clearNotCapturedResumeMemory";
       requestId: string;
     }
@@ -314,6 +382,7 @@ export type ServerToClientMessage =
       promptThresholds: PromptThresholdConfiguration;
       codexContext: CodexContextStatus;
       terminalLayout: TerminalLayoutConfiguration;
+      usageMetrics: UsageMetricsSnapshot;
     }
   | {
       type: "sessionCreated";
@@ -380,6 +449,11 @@ export type ServerToClientMessage =
       type: "resumeMemoryList";
       requestId: string;
       memory: CodexResumeMemory[];
+    }
+  | {
+      type: "usageMetricsUpdated";
+      requestId?: string;
+      usageMetrics: UsageMetricsSnapshot;
     }
   | {
       type: "error";

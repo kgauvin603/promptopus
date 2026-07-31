@@ -17,6 +17,7 @@ Compatibility note: the repository, npm package, commands, environment variables
 - Managed local SSH key registry and saved hosts.
 - `Save & close`, `Delete`, `Kill`, and resume memory.
 - External Codex resume ID import.
+- Structured usage summary when Codex App Server telemetry is available.
 - Local start/stop/status scripts for one-owner MacBook use.
 
 ## Quick commands
@@ -30,6 +31,14 @@ npm run doctor
 npm run build
 npm run local:start
 ```
+
+For per-session Context and Turns on newly created local Codex/tmux sessions, start with telemetry enabled:
+
+```bash
+npm run local:start:telemetry
+```
+
+This opt-in applies only to the launched backend process; it does not modify `.env.local`. Existing local sessions must be recreated without resume to use it.
 
 Open `http://127.0.0.1:4321`, unlock with the owner token from `.env.local`, then add a local project or SSH host.
 
@@ -148,6 +157,27 @@ PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS=true
 Each session card has a `Collapse` / `Expand` control. Collapsing hides the pane locally without killing, detaching, or deleting the tmux/Codex session. When output arrives while you are scrolled up in a terminal, Promptopus shows a small `Jump to latest` button inside that pane.
 
 The per-session actions remain distinct: `Save & close` exits Codex gracefully and stores resume memory, `Delete` removes the local card/history row without deleting hosts, keys, or resume memory, and `Kill` is the destructive tmux/session termination path. Existing saved hosts, uploaded SSH keys, persisted session metadata, and Codex resume memory are preserved across layout changes and restarts.
+
+## Usage summary
+
+Promptopus includes a compact usage summary on the dashboard:
+
+- Dashboard account usage, refreshed on startup, socket reconnect, manual Refresh, and every 10 minutes by default.
+- Per-session Context and Turns for newly created, telemetry-enabled local tmux sessions.
+
+For an opt-in local session, Promptopus starts one private Codex App Server and a companion loopback proxy. The interactive TUI connects through that proxy with `codex --remote ws://127.0.0.1:<port>`, so Promptopus observes the TUI-owned structured stream without parsing terminal output. `thread/tokenUsage/updated` supplies Context; `turn/completed` supplies deduplicated completed-turn counts.
+
+Start the backend with `npm run local:start:telemetry`, then create a **new local session without resuming** an existing Codex conversation. Sessions created before telemetry was enabled remain unavailable until recreated. SSH sessions remain unavailable in this phase. A telemetry failure never blocks the interactive terminal; the card shows `Telemetry unavailable` with a concise reason. Account usage remains supported through the independent, read-only `account/usage/read` request. Cached dashboard values are marked stale while the browser socket is disconnected.
+
+Configuration:
+
+```dotenv
+PROMPTOPUS_USAGE_METRICS_ENABLED=true
+PROMPTOPUS_ACCOUNT_USAGE_REFRESH_MINUTES=10
+PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY=false
+```
+
+The account usage display intentionally shows only token usage totals and the period label when available. It does not display rate limits, remaining quota, plan limits, warnings, or upgrade messaging.
 
 ## Codex TUI Defaults
 

@@ -1,5 +1,5 @@
 import { nanoid } from "nanoid";
-import type { CodexContextStatus, CodexResumeMemory, HostDiagnosticResult, PromptThresholdConfiguration, ResumeStrategy, SavedSpecificationSummary, ServerToClientMessage, SessionSummary, TerminalLayoutConfiguration, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, CodexResumeMemory, HostDiagnosticResult, PromptThresholdConfiguration, ResumeStrategy, SavedSpecificationSummary, ServerToClientMessage, SessionSummary, TerminalLayoutConfiguration, TerminalSize, UsageMetricsSnapshot } from "@codex-mux/shared/protocol";
 import { isTerminalSize, PROTOCOL_VERSION } from "@codex-mux/shared/protocol";
 import type { AuditLog } from "../db/auditLog.js";
 import type { SessionStore } from "../db/sessionStore.js";
@@ -11,6 +11,8 @@ import { sanitizeId, sanitizeTmuxName } from "../utils/safeNames.js";
 import type { CodexTuiLaunchConfig } from "./codexTuiConfig.js";
 import type { TerminalProcess } from "./TerminalProcess.js";
 import { SpecificationFileService } from "./SpecificationFileService.js";
+import { CodexUsageTelemetry, type AccountUsageProvider } from "../telemetry/codexUsageTelemetry.js";
+import { stopLocalAppServerTelemetry } from "../telemetry/LocalAppServerTelemetry.js";
 import { MockTerminalProcess } from "./adapters/MockTerminalAdapter.js";
 import { LocalTmuxCodexProcess } from "./adapters/LocalTmuxCodexAdapter.js";
 import { SshTmuxCodexProcess, type CodexResumeLaunch, type SshTmuxStartMode } from "./adapters/SshTmuxCodexAdapter.js";
@@ -97,10 +99,17 @@ export interface SessionManagerOptions {
   terminalLayout?: TerminalLayoutConfiguration;
   localPathExtra?: string;
   codexTui?: CodexTuiLaunchConfig;
+  usageMetrics?: {
+    enabled: boolean;
+    accountUsageRefreshMinutes: number;
+    accountUsageProvider?: AccountUsageProvider;
+  };
+  localAppServerTelemetry?: boolean;
   processFactory?: TerminalProcessFactory;
 }
 
 export interface TerminalProcessFactoryInput {
+  sessionId: string;
   host: HostConfig;
   cwd: string;
   name: string;
@@ -205,6 +214,7 @@ export class SessionManager {
   private readonly promptThresholds: PromptThresholdConfiguration;
   private readonly terminalLayout: TerminalLayoutConfiguration;
   private readonly specificationFiles: SpecificationFileService;
+  private readonly usageTelemetry: CodexUsageTelemetry;
 
   constructor(private readonly options: SessionManagerOptions) {
     this.saveCloseTimeoutMs = options.saveCloseTimeoutMs ?? DEFAULT_SAVE_CLOSE_TIMEOUT_MS;
@@ -217,6 +227,11 @@ export class SessionManager {
     this.promptThresholds = options.promptThresholds ?? defaultPromptThresholds();
     this.terminalLayout = options.terminalLayout ?? DEFAULT_TERMINAL_LAYOUT;
     this.specificationFiles = new SpecificationFileService(options.hostRegistry);
+    this.usageTelemetry = new CodexUsageTelemetry({
+      enabled: options.usageMetrics?.enabled ?? false,
+      accountUsageRefreshMinutes: options.usageMetrics?.accountUsageRefreshMinutes ?? 10,
+      ...(options.usageMetrics?.accountUsageProvider === undefined ? {} : { accountUsageProvider: options.usageMetrics.accountUsageProvider })
+    });
     this.restoreStaleSessions();
     if (options.idleTimeoutMs > 0) {
       this.idleTimer = setInterval(() => this.expireIdleSessions(), Math.min(options.idleTimeoutMs, 60_000));
@@ -230,6 +245,15 @@ export class SessionManager {
 
   listResumeMemory(): CodexResumeMemory[] {
     return (this.options.sessionStore?.listResumeMemory() ?? []).map(safeResumeMemoryForClient);
+  }
+
+  usageMetrics(): UsageMetricsSnapshot {
+    return this.usageTelemetry.snapshot(this.list());
+  }
+
+  async refreshAccountUsage(): Promise<UsageMetricsSnapshot> {
+    await this.usageTelemetry.refreshAccountUsage();
+    return this.usageMetrics();
   }
 
   hasActiveSessionsForHost(hostId: string): boolean {
@@ -314,6 +338,7 @@ export class SessionManager {
     };
 
     const process = this.createProcess({
+      sessionId: id,
       host,
       cwd,
       name: displayName,
@@ -391,6 +416,7 @@ export class SessionManager {
       managed.summary = { ...this.withoutErrorMessage(managed.summary), status: "connecting", cwd, updatedAt: new Date().toISOString() };
       this.persist(managed.summary);
       managed.process = this.createProcess({
+        sessionId: managed.summary.id,
         host,
         cwd,
         name: managed.summary.name,
@@ -663,6 +689,7 @@ export class SessionManager {
     managed.deleteAfterSaveRequestId = undefined;
     managed.clients.clear();
     managed.process?.dispose();
+    stopLocalAppServerTelemetry(sessionId);
     managed.process = null;
     managed.summary = { ...managed.summary, status: "deleted", updatedAt: new Date().toISOString() };
     this.sessions.delete(sessionId);
@@ -833,7 +860,8 @@ export class SessionManager {
       maxLiveSessions: this.maxLiveSessions,
       promptThresholds: this.promptThresholds,
       codexContext: unavailableCodexContext(),
-      terminalLayout: this.terminalLayout
+      terminalLayout: this.terminalLayout,
+      usageMetrics: this.usageMetrics()
     };
   }
 
@@ -938,6 +966,37 @@ export class SessionManager {
     });
     process.onExit((exit) => {
       this.handleProcessExit(managed, process, exit);
+    });
+    process.onStructuredEvent?.((event) => {
+      if (event.method === "promptopus/telemetry/state") {
+        const details = event.details && typeof event.details === "object" ? event.details as { state?: unknown; reason?: unknown } : {};
+        const state = details.state;
+        if (state === "connecting" || state === "connected" || state === "disconnected") {
+          managed.summary = {
+            ...managed.summary,
+            telemetry: {
+              state,
+              transport: "local",
+              lastEventAt: new Date().toISOString(),
+              ...(typeof details.reason === "string" ? { failureReason: details.reason } : {})
+            }
+          };
+          this.persist(managed.summary);
+          this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+        }
+        return;
+      }
+      if (event.method === "promptopus/telemetry/mapped") {
+        const threadId = telemetryThreadId(event.details);
+        if (!threadId) return;
+        this.usageTelemetry.mapSessionToThread(sessionId, threadId);
+        managed.summary = { ...managed.summary, telemetry: { state: "connected", threadId, transport: "local", lastEventAt: new Date().toISOString() } };
+        this.persist(managed.summary);
+        this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+        return;
+      }
+      const changed = this.usageTelemetry.handleStructuredEvent(sessionId, event);
+      if (changed) this.broadcast(sessionId, { type: "usageMetricsUpdated", usageMetrics: this.usageMetrics() });
     });
   }
 
@@ -1112,6 +1171,7 @@ export class SessionManager {
           cols: input.size.cols,
           rows: input.size.rows,
           mode: input.mode,
+          ...(this.options.localAppServerTelemetry && input.mode === "create-or-attach" && input.resumeStrategy === undefined ? { telemetry: { sessionId: input.sessionId } } : {}),
           ...(resume === undefined ? {} : { resume }),
           localPathExtra: this.options.localPathExtra ?? "",
           ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui })
@@ -1407,6 +1467,12 @@ function safeResumeMemoryForClient(memory: CodexResumeMemory): CodexResumeMemory
     return { ...safe, displayResumeCommand: `codex resume ${memory.resumeArgPreview}` };
   }
   return safe;
+}
+
+function telemetryThreadId(details: unknown): string | undefined {
+  if (!details || typeof details !== "object") return undefined;
+  const value = details as { threadId?: unknown };
+  return typeof value.threadId === "string" && value.threadId.length > 0 ? value.threadId : undefined;
 }
 
 function normalizeResumeNote(note: string | undefined): string | undefined {

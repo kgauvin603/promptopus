@@ -169,6 +169,7 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
   assert.match(fresh.at(-1) ?? "", /^cd /);
   assert.match(fresh.at(-1) ?? "", /&& exec '.+codex' '--profile' 'qa' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"'$/);
   assert.equal(fresh.join(" ").includes("ssh"), false);
+  assert.equal(fresh.join(" ").includes("--remote"), false, "local TUI must not be forced onto a separate App Server thread");
 
   const last = buildLocalTmuxCodexArgs({
     cwd: "/Users/you/Projects/app",

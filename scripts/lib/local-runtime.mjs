@@ -15,6 +15,7 @@ export const PRESERVED_STATE_PATHS = [
 
 export const WRAPPER_SPECS = [
   ["codex-mux-start.command", "local:start"],
+  ["codex-mux-start-telemetry.command", "local:start:telemetry"],
   ["codex-mux-stop.command", "local:stop"],
   ["codex-mux-restart.command", "local:restart"],
   ["codex-mux-status.command", "local:status"],
@@ -250,6 +251,7 @@ export async function startLocal(root, options = {}) {
       stdio: ["ignore", outFd, errFd],
       env: {
         ...process.env,
+        ...(options.extraEnv ?? {}),
         CODEX_MUX_REPO_ROOT: root,
         NODE_ENV: "production",
         CODEX_MUX_HOST: "127.0.0.1",

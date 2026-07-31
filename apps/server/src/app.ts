@@ -12,6 +12,7 @@ import { AuditLog } from "./db/auditLog.js";
 import { SessionStore } from "./db/sessionStore.js";
 import { runHostDiagnostics } from "./diagnostics/hostDiagnostics.js";
 import { SessionManager } from "./sessions/SessionManager.js";
+import { CodexAppServerAccountUsageProvider } from "./telemetry/CodexAppServerAccountUsageProvider.js";
 import { authorizeUpgrade, createTerminalSocketServer, isAllowedBrowserOrigin } from "./ws/terminalSocket.js";
 
 export async function buildApp(env: AppEnv) {
@@ -67,8 +68,17 @@ export async function buildApp(env: AppEnv) {
     codexTui: {
       animations: env.CODEX_MUX_CODEX_TUI_ANIMATIONS,
       pet: env.CODEX_MUX_CODEX_TUI_PET
-    }
+    },
+    usageMetrics: {
+      enabled: env.usageMetricsEnabled,
+      accountUsageRefreshMinutes: env.accountUsageRefreshMinutes,
+      ...(env.usageMetricsEnabled ? { accountUsageProvider: new CodexAppServerAccountUsageProvider() } : {})
+    },
+    localAppServerTelemetry: env.localAppServerTelemetry
   });
+  // Start the one global read without delaying server availability. Failures
+  // intentionally surface as Unavailable in the dashboard.
+  void sessionManager.refreshAccountUsage();
   const wss = createTerminalSocketServer({
     auth,
     sessionManager,

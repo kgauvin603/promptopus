@@ -14,6 +14,7 @@ import {
   workbenchPanelStorageKey
 } from "./components/workbenchState.js";
 import { RECONNECTING_ERROR, SOCKET_AUTH_FAILED_MESSAGE, SOCKET_BACKEND_UNAVAILABLE_MESSAGE, useTerminalSocket } from "./hooks/useTerminalSocket.js";
+import { accountUsageDisplay } from "./usage/usageFormatting.js";
 
 export function App() {
   const { token, saveToken, clearToken } = useOwnerToken();
@@ -26,6 +27,7 @@ export function App() {
   const liveSessionCount = liveWorkbenchSessionCount(mux.sessions);
   const maxLiveSessions = mux.maxLiveSessions ?? DEFAULT_MAX_LIVE_SESSIONS;
   const atLiveSessionLimit = isAtLiveSessionLimit(liveSessionCount, maxLiveSessions);
+  const accountUsage = accountUsageDisplay(mux.usageMetrics.account, !mux.connected);
   const refreshManagement = () => {
     mux.reconnect();
   };
@@ -69,6 +71,13 @@ export function App() {
             Live sessions: {liveSessionCount} / {maxLiveSessions}
           </span>
         </div>
+        <div className="account-usage-strip" role="status" aria-live="polite">
+          <span className="account-usage-label">Account usage</span>
+          <strong title={accountUsage.title}>{accountUsage.label}</strong>
+          <button type="button" onClick={mux.refreshAccountUsage} disabled={!mux.connected}>
+            Refresh
+          </button>
+        </div>
         {showConnectionNotice ? (
           <div className="connection-banner" role="status" aria-live="polite">
             {socketNoticeText(mux.connectionState, mux.hosts.length)}
@@ -95,6 +104,8 @@ export function App() {
           promptThresholds={mux.promptThresholds}
           terminalLayout={mux.terminalLayout}
           codexContext={mux.codexContext}
+          usageBySessionId={mux.usageMetrics.sessions}
+          usageStale={!mux.connected}
           promptSendStatuses={mux.promptSendStatuses}
           onDelete={mux.deleteSession}
           onForgetResume={mux.forgetResumeMemory}

@@ -213,6 +213,11 @@ export function createTerminalSocketServer(options: TerminalSocketOptions): WebS
             send({ type: "resumeMemoryList", requestId: message.requestId, memory: options.sessionManager.listResumeMemory() });
             break;
           }
+          case "refreshAccountUsage": {
+            const usageMetrics = await options.sessionManager.refreshAccountUsage();
+            send({ type: "usageMetricsUpdated", requestId: message.requestId, usageMetrics });
+            break;
+          }
           case "clearNotCapturedResumeMemory": {
             options.sessionManager.clearNotCapturedResumeMemory("local-owner");
             send({ type: "resumeMemoryList", requestId: message.requestId, memory: options.sessionManager.listResumeMemory() });
@@ -446,6 +451,12 @@ export function parseClientMessage(raw: RawData | string, limits: ClientMessageL
       if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
       return {
         type: "listResumeMemory",
+        requestId: parsed.requestId
+      };
+    case "refreshAccountUsage":
+      if (typeof parsed.requestId !== "string") throw new Error("requestId is required");
+      return {
+        type: "refreshAccountUsage",
         requestId: parsed.requestId
       };
     case "clearNotCapturedResumeMemory":

@@ -22,6 +22,7 @@
     "resume:import": "node scripts/import-resume-memory.mjs",
     "resume:list": "node scripts/list-resume-memory.mjs",
     "local:start": "node scripts/local-start.mjs",
+    "local:start:telemetry": "node scripts/local-start-telemetry.mjs",
     "local:stop": "node scripts/local-stop.mjs",
     "local:restart": "node scripts/local-restart.mjs",
     "local:status": "node scripts/local-status.mjs",

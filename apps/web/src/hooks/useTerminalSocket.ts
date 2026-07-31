@@ -13,7 +13,8 @@ import {
   type SessionSummary,
   type SshKeySummary,
   type TerminalLayoutConfiguration,
-  type TerminalSize
+  type TerminalSize,
+  type UsageMetricsSnapshot
 } from "@codex-mux/shared/protocol";
 import { fetchHosts, fetchLocalProjects, fetchResumeMemory, fetchSshKeys, RestApiError } from "../api/client.js";
 import { DEFAULT_CODEX_CONTEXT_STATUS, DEFAULT_PROMPT_THRESHOLDS } from "../prompt/promptSafety.js";
@@ -29,6 +30,24 @@ export type PromptSendStatus =
 const INITIAL_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5_000;
 const DEFAULT_MAX_LIVE_SESSIONS = 6;
+const DEFAULT_USAGE_METRICS: UsageMetricsSnapshot = {
+  sessions: {},
+  account: {
+    state: "unavailable",
+    label: "Unavailable",
+    message: "Structured Codex account usage telemetry is unavailable.",
+    source: "codex-app-server"
+  },
+  configuration: {
+    enabled: true,
+    accountUsageRefreshMinutes: 10,
+    telemetryMethods: {
+      threadTokenUsageUpdated: true,
+      turnCompleted: true,
+      accountUsageRead: true
+    }
+  }
+};
 export const DEFAULT_TERMINAL_LAYOUT: TerminalLayoutConfiguration = {
   terminalHeight: "60vh",
   terminalMaxHeight: "760px",
@@ -88,6 +107,7 @@ export function useTerminalSocket(token: string | null) {
   const [terminalLayout, setTerminalLayout] = useState<TerminalLayoutConfiguration>(DEFAULT_TERMINAL_LAYOUT);
   const [promptThresholds, setPromptThresholds] = useState<PromptThresholdConfiguration>(DEFAULT_PROMPT_THRESHOLDS);
   const [codexContext, setCodexContext] = useState<CodexContextStatus>(DEFAULT_CODEX_CONTEXT_STATUS);
+  const [usageMetrics, setUsageMetrics] = useState<UsageMetricsSnapshot>(DEFAULT_USAGE_METRICS);
   const [lastError, setLastError] = useState<string | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [setupLoading, setSetupLoading] = useState(false);
@@ -117,6 +137,16 @@ export function useTerminalSocket(token: string | null) {
       next[existing] = memory;
       return next;
     });
+  }, []);
+
+  const send = useCallback((message: ClientToServerMessage) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setLastError("WebSocket is not connected");
+      return false;
+    }
+    ws.send(JSON.stringify(message));
+    return true;
   }, []);
 
   useEffect(() => {
@@ -209,6 +239,7 @@ export function useTerminalSocket(token: string | null) {
       setMaxLiveSessions(DEFAULT_MAX_LIVE_SESSIONS);
       setPromptThresholds(DEFAULT_PROMPT_THRESHOLDS);
       setCodexContext(DEFAULT_CODEX_CONTEXT_STATUS);
+      setUsageMetrics(DEFAULT_USAGE_METRICS);
       setLastError(null);
       setPreflightFailure(null);
       setPromptSendStatuses({});
@@ -228,6 +259,7 @@ export function useTerminalSocket(token: string | null) {
       setMaxLiveSessions(DEFAULT_MAX_LIVE_SESSIONS);
       setPromptThresholds(DEFAULT_PROMPT_THRESHOLDS);
       setCodexContext(DEFAULT_CODEX_CONTEXT_STATUS);
+      setUsageMetrics(DEFAULT_USAGE_METRICS);
       setPreflightFailure(null);
       setPromptSendStatuses({});
     }
@@ -318,6 +350,8 @@ export function useTerminalSocket(token: string | null) {
             setTerminalLayout(message.terminalLayout ?? DEFAULT_TERMINAL_LAYOUT);
             setPromptThresholds(message.promptThresholds ?? DEFAULT_PROMPT_THRESHOLDS);
             setCodexContext(message.codexContext ?? DEFAULT_CODEX_CONTEXT_STATUS);
+            setUsageMetrics(message.usageMetrics ?? DEFAULT_USAGE_METRICS);
+            send({ type: "refreshAccountUsage", requestId: crypto.randomUUID() });
             break;
           case "sessionCreated":
             attachedSessionIds.current.add(message.session.id);
@@ -405,6 +439,9 @@ export function useTerminalSocket(token: string | null) {
           case "resumeMemoryList":
             setResumeMemory(message.memory);
             break;
+          case "usageMetricsUpdated":
+            setUsageMetrics(message.usageMetrics);
+            break;
           case "error":
             if (isTransientResizeValidationError(message)) break;
             if (message.code === "preflight_failed" && message.requestId && message.preflight) {
@@ -438,17 +475,17 @@ export function useTerminalSocket(token: string | null) {
         ws.close();
       }
     };
-  }, [connectionAttempt, token, upsertResumeMemory, upsertSession]);
+  }, [connectionAttempt, send, token, upsertResumeMemory, upsertSession]);
 
-  const send = useCallback((message: ClientToServerMessage) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      setLastError("WebSocket is not connected");
-      return false;
-    }
-    ws.send(JSON.stringify(message));
-    return true;
-  }, []);
+  useEffect(() => {
+    if (!token || !connected || !usageMetrics.configuration.enabled) return;
+    const minutes = usageMetrics.configuration.accountUsageRefreshMinutes;
+    const intervalMs = Math.max(1, minutes) * 60_000;
+    const interval = window.setInterval(() => {
+      send({ type: "refreshAccountUsage", requestId: crypto.randomUUID() });
+    }, intervalMs);
+    return () => window.clearInterval(interval);
+  }, [connected, send, token, usageMetrics.configuration.accountUsageRefreshMinutes, usageMetrics.configuration.enabled]);
 
   const createSession = useCallback((input: CreateSessionInput, options?: CreateSessionOptions) => {
     if (!isTerminalSize(input.size)) {
@@ -581,6 +618,10 @@ export function useTerminalSocket(token: string | null) {
     send({ type: "clearNotCapturedResumeMemory", requestId: crypto.randomUUID() });
   }, [send]);
 
+  const refreshAccountUsage = useCallback(() => {
+    send({ type: "refreshAccountUsage", requestId: crypto.randomUUID() });
+  }, [send]);
+
   const clearPreflightFailure = useCallback(() => {
     setPreflightFailure(null);
   }, []);
@@ -623,6 +664,7 @@ export function useTerminalSocket(token: string | null) {
     terminalLayout,
     promptThresholds,
     codexContext,
+    usageMetrics,
     lastError,
     setupError,
     setupLoading,
@@ -641,6 +683,7 @@ export function useTerminalSocket(token: string | null) {
     terminate,
     clearFailedSessions,
     clearNotCapturedResumeMemory,
+    refreshAccountUsage,
     clearPreflightFailure,
     subscribeOutput
   };

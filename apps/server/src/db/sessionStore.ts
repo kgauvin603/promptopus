@@ -2,10 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import DatabaseConstructor from "better-sqlite3";
 import type BetterSqlite3 from "better-sqlite3";
-import type { AdapterKind, CodexResumeMemory, ResumeMemorySource, ResumeMemoryStatus, ResumeStrategy, SessionStatus, SessionSummary } from "@codex-mux/shared/protocol";
+import type { AdapterKind, CodexResumeMemory, ResumeMemorySource, ResumeMemoryStatus, ResumeStrategy, SessionStatus, SessionSummary, SessionTelemetrySummary } from "@codex-mux/shared/protocol";
 import type { AuditEventRecord } from "./auditLog.js";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 interface SessionRow {
   id: string;
@@ -20,6 +20,7 @@ interface SessionRow {
   exit_code: number | null;
   exit_signal: string | null;
   error_message: string | null;
+  telemetry_json: string | null;
 }
 
 interface ResumeMemoryRow {
@@ -58,6 +59,7 @@ export interface PersistedSessionMetadata {
   exitCode: number | null;
   exitSignal: string | null;
   errorMessage: string | null;
+  telemetry?: SessionTelemetrySummary;
 }
 
 export class SessionStore {
@@ -76,6 +78,7 @@ export class SessionStore {
     exitCode: number | null;
     exitSignal: string | null;
     errorMessage: string | null;
+    telemetryJson: string | null;
   }]>;
   private readonly listStaleStatement: BetterSqlite3.Statement<[], SessionRow>;
   private readonly listSessionsStatement: BetterSqlite3.Statement<[], SessionRow>;
@@ -150,6 +153,7 @@ export class SessionStore {
         exit_code,
         exit_signal,
         error_message
+        ,telemetry_json
       )
       VALUES (
         @id,
@@ -164,6 +168,7 @@ export class SessionStore {
         @exitCode,
         @exitSignal,
         @errorMessage
+        ,@telemetryJson
       )
       ON CONFLICT(id) DO UPDATE SET
         host_id = excluded.host_id,
@@ -176,6 +181,7 @@ export class SessionStore {
         exit_code = excluded.exit_code,
         exit_signal = excluded.exit_signal,
         error_message = excluded.error_message
+        ,telemetry_json = excluded.telemetry_json
     `);
     this.listStaleStatement = this.db.prepare(`
       SELECT
@@ -191,6 +197,7 @@ export class SessionStore {
         exit_code,
         exit_signal,
         error_message
+        ,telemetry_json
       FROM sessions
       WHERE status NOT IN ('exited', 'error')
       ORDER BY updated_at DESC
@@ -209,6 +216,7 @@ export class SessionStore {
         exit_code,
         exit_signal,
         error_message
+        ,telemetry_json
       FROM sessions
       ORDER BY updated_at DESC
     `);
@@ -447,6 +455,7 @@ export class SessionStore {
       exitCode: summary.exitCode ?? null,
       exitSignal: summary.exitSignal ?? null,
       errorMessage: summary.errorMessage ?? null
+      ,telemetryJson: summary.telemetry === undefined ? null : JSON.stringify(summary.telemetry)
     });
     this.chmodDatabaseFiles();
   }
@@ -575,6 +584,7 @@ export class SessionStore {
   }
 
   private rowToSession(row: SessionRow): PersistedSessionMetadata {
+    const telemetry = parseTelemetry(row.telemetry_json);
     return {
       id: row.id,
       hostId: row.host_id,
@@ -587,7 +597,8 @@ export class SessionStore {
       updatedAt: row.updated_at,
       exitCode: row.exit_code,
       exitSignal: row.exit_signal,
-      errorMessage: row.error_message
+      errorMessage: row.error_message,
+      ...(telemetry === undefined ? {} : { telemetry })
     };
   }
 
@@ -653,14 +664,16 @@ export class SessionStore {
 
     const columns = this.tableColumns("sessions");
     const currentVersion = Number(this.db.pragma("user_version", { simple: true }));
-    const needsMigration =
+      const needsMigration =
       !columns.has("adapter") ||
+      !columns.has("telemetry_json") ||
       currentVersion < SCHEMA_VERSION;
 
     if (!needsMigration) return;
 
     this.createSessionsTable("sessions_next");
     const adapterExpression = columns.has("adapter") ? "adapter" : "'ssh-tmux-codex'";
+    const telemetryExpression = columns.has("telemetry_json") ? "telemetry_json" : "NULL";
     this.db.exec(`
       INSERT INTO sessions_next (
         id,
@@ -674,7 +687,8 @@ export class SessionStore {
         updated_at,
         exit_code,
         exit_signal,
-        error_message
+        error_message,
+        telemetry_json
       )
       SELECT
         id,
@@ -692,7 +706,8 @@ export class SessionStore {
         updated_at,
         exit_code,
         exit_signal,
-        error_message
+        error_message,
+        ${telemetryExpression}
       FROM sessions
       WHERE status IN ('creating', 'connecting', 'connected', 'detached', 'recoverable', 'stale', 'exited', 'error');
 
@@ -727,6 +742,7 @@ export class SessionStore {
         exit_code INTEGER,
         exit_signal TEXT,
         error_message TEXT
+        ,telemetry_json TEXT
       ) STRICT;
     `);
   }
@@ -879,5 +895,17 @@ export class SessionStore {
     for (const filePath of [this.resolvedPath, `${this.resolvedPath}-wal`, `${this.resolvedPath}-shm`]) {
       if (fs.existsSync(filePath)) fs.chmodSync(filePath, 0o600);
     }
+  }
+}
+
+function parseTelemetry(value: string | null): SessionTelemetrySummary | undefined {
+  if (!value) return undefined;
+  try {
+    const telemetry = JSON.parse(value) as Partial<SessionTelemetrySummary>;
+    if (!telemetry || typeof telemetry !== "object") return undefined;
+    if (!["unavailable", "connecting", "connected", "disconnected"].includes(String(telemetry.state))) return undefined;
+    return telemetry as SessionTelemetrySummary;
+  } catch {
+    return undefined;
   }
 }

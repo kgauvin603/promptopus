@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, SessionUsageSummary, TerminalSize } from "@codex-mux/shared/protocol";
 import type { PromptSendStatus, SendPromptInput } from "../hooks/useTerminalSocket.js";
 import {
   buildReferencePrompt,
@@ -28,6 +28,7 @@ import {
   validTerminalSizeOrNull,
   type PausedOutputBuffer
 } from "./terminalPaneState.js";
+import { completedTurnsDisplay, contextUsageDisplay } from "../usage/usageFormatting.js";
 
 interface Props {
   session: SessionSummary;
@@ -47,6 +48,8 @@ interface Props {
   onSendPrompt(sessionId: string, input: SendPromptInput): void;
   promptThresholds: PromptThresholdConfiguration;
   codexContext: CodexContextStatus;
+  usage: SessionUsageSummary | undefined;
+  usageStale: boolean;
   promptSendStatus: PromptSendStatus;
   onDelete(sessionId: string, mode: "delete-card" | "save-close-delete"): void;
   onForgetResume(input: { hostId: string; cwd: string; sessionName: string }): void;
@@ -604,7 +607,9 @@ export function TerminalPane(props: Props) {
         : "Prompt sent."
       : props.promptSendStatus.state === "error"
         ? props.promptSendStatus.message
-        : null;
+      : null;
+  const contextUsage = contextUsageDisplay(props.usage, props.usageStale);
+  const turnUsage = completedTurnsDisplay(props.usage, props.usageStale);
 
   return (
     <section
@@ -642,6 +647,32 @@ export function TerminalPane(props: Props) {
               <dd>{formatSessionTimestamp(props.session.updatedAt)}</dd>
             </div>
           </dl>
+          <dl className="terminal-usage-metrics" aria-label={`Codex usage for ${props.session.name}`}>
+            <div className="terminal-context-metric">
+              <dt>Context</dt>
+              <dd title={contextUsage.title}>
+                {contextUsage.percent === null ? (
+                  <span className="usage-unavailable">{contextUsage.label}</span>
+                ) : (
+                  <>
+                    <span className={contextUsage.critical ? "context-progress critical" : "context-progress"} aria-hidden="true">
+                      <span style={{ width: `${contextUsage.percent}%` }} />
+                    </span>
+                    <span>{contextUsage.label}</span>
+                  </>
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>Turns</dt>
+              <dd title={turnUsage.title}>{turnUsage.label}</dd>
+            </div>
+          </dl>
+          {props.usage?.context.state === "unavailable" ? (
+            <div className="telemetry-diagnostic" role="status">
+              {props.usage.context.message}
+            </div>
+          ) : null}
         </div>
         <div className="terminal-actions">
           <span className={`status status-${props.session.status}`} aria-live="polite">Session: {props.session.status}</span>
