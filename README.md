@@ -411,13 +411,18 @@ The wrapper installer creates these clickable files in `~/Projects`:
 
 ```text
 ~/Projects/codex-mux-start.command
+~/Projects/codex-mux-start-telemetry.command
 ~/Projects/codex-mux-stop.command
 ~/Projects/codex-mux-restart.command
 ~/Projects/codex-mux-status.command
 ~/Projects/codex-mux-save-stop.command
 ```
 
-The wrappers contain only `cd ~/Projects/codex-mux` and the matching `npm run local:*` command. They do not contain owner tokens, private key paths, private key contents, or resume signatures.
+`codex-mux-start-telemetry.command` launches `local:start:telemetry`, which enables per-session Context and Turns for newly created local sessions without changing `.env.local`. The wrappers contain only `cd ~/Projects/codex-mux` and the matching `npm run local:*` command. They do not contain owner tokens, private key paths, private key contents, or resume signatures.
+
+### macOS Applications launcher
+
+An owner may install the local `Promptopus.app` launcher in `/Applications` for all users or `~/Applications` for one user. The launcher runs `npm run local:start:telemetry` and opens the local dashboard. The application bundle contains no owner token, credentials, SSH keys, or persisted session data; it relies on the configured Promptopus project directory and the local owner setup.
 
 Persistent state preserved by start/stop/reboot:
 
