@@ -1,0 +1,29 @@
+Promptopus project handoff archive
+
+CURRENT_STATE.md	4688 bytes
+HANDOFF.json	2679 bytes
+NEXT_CODEX_PROMPT.md	3062 bytes
+PRODUCT_REQUIREMENTS.md	3735 bytes
+PROJECT_HISTORY.md	6514 bytes
+PROMPT_AND_DECISION_INDEX.md	2091 bytes
+SECURITY_NOTES.md	1388 bytes
+START_HERE.md	1712 bytes
+TECHNICAL_DECISIONS.md	5085 bytes
+VALIDATION_CHECKLIST.md	2719 bytes
+assets/icons/apple-touch-icon.png	27933 bytes
+assets/icons/favicon-16.png	675 bytes
+assets/icons/favicon-32.png	1790 bytes
+assets/icons/favicon-48.png	3312 bytes
+assets/icons/promptopus-icon-1024.png	652626 bytes
+assets/icons/promptopus-icon-192.png	31091 bytes
+assets/icons/promptopus-icon-512.png	179466 bytes
+assets/promptopus-icon-pack.zip	973166 bytes
+references/01-original-codex-mux.png	315102 bytes
+references/02-approved-redwood-mockup.png	1026652 bytes
+references/03-promptopus-mascot.png	2217315 bytes
+references/04-ai-assistant-pet.png	1031036 bytes
+references/05-hosts-alignment-issue.png	338957 bytes
+references/06-multi-session-overcrowded.png	389830 bytes
+references/07-six-session-grid.png	334532 bytes
+references/08-latest-telemetry-failure.png	426783 bytes
+references/README.md	1015 bytes

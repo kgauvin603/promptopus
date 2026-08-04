@@ -176,18 +176,20 @@ test("local tmux command constructs fresh and resume launches without SSH", () =
     tmuxName: "codex-mux-local-app",
     codexCommand: "codex",
     mode: "create-or-attach",
-    resume: { strategy: "last-in-cwd" }
+    resume: { strategy: "last-in-cwd" },
+    remoteEndpoint: "ws://127.0.0.1:43101"
   });
-  assert.match(last.at(-1) ?? "", /'.+codex' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"' 'resume' '--last'$/);
+  assert.match(last.at(-1) ?? "", /'.+codex' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"' '--remote' 'ws:\/\/127\.0\.0\.1:43101' 'resume' '--last'$/);
 
   const sessionId = buildLocalTmuxCodexArgs({
     cwd: "/Users/you/Projects/app",
     tmuxName: "codex-mux-local-app",
     codexCommand: "codex",
     mode: "create-or-attach",
-    resume: { strategy: "session-id", resumeArg: "test-session-123" }
+    resume: { strategy: "session-id", resumeArg: "test-session-123" },
+    remoteEndpoint: "ws://127.0.0.1:43102"
   });
-  assert.match(sessionId.at(-1) ?? "", /'.+codex' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"' 'resume' 'test-session-123'$/);
+  assert.match(sessionId.at(-1) ?? "", /'.+codex' '-c' 'tui\.animations=false' '-c' 'tui\.pet="disabled"' '--remote' 'ws:\/\/127\.0\.0\.1:43102' 'resume' 'test-session-123'$/);
   assert.throws(
     () => buildLocalTmuxCodexArgs({
       cwd: "/Users/you/Projects/app",

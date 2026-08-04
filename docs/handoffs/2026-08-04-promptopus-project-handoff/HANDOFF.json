@@ -1,0 +1,72 @@
+{
+  "project": {
+    "public_name": "Promptopus",
+    "repository_compatibility_name": "codex-mux",
+    "observed_repo_path": "/mnt/Projects/codex-mux",
+    "observed_local_url": "http://127.0.0.1:4321/",
+    "frontend": "Vite React (reported by prior implementation run)",
+    "style": "Oracle Redwood Shores-inspired",
+    "security_posture": "local-first, loopback-only"
+  },
+  "runtime_commands": {
+    "doctor": "npm run doctor",
+    "start": "npm run local:start",
+    "stop": "npm run local:stop"
+  },
+  "codex": {
+    "reported_version": "0.144.4",
+    "verified_interfaces_reported": [
+      "thread/tokenUsage/updated",
+      "turn/completed",
+      "account/usage/read"
+    ]
+  },
+  "product_decisions": {
+    "visible_sessions": 6,
+    "all_sessions_interactive": true,
+    "single_active_session_tabs": false,
+    "terminal_pet_default": false,
+    "tui_animations_default": false,
+    "account_usage_is_reporting_only": true,
+    "show_rate_limits_or_quota": false,
+    "external_branding": "Promptopus",
+    "preserve_internal_codex_mux_identifiers_when_risky": true
+  },
+  "working_or_reported": [
+    "Promptopus branding and mascot assets",
+    "Oracle Redwood Shores-inspired UI direction",
+    "global Account Usage adapter/reporting",
+    "session Context and Turns dashboard placeholders",
+    "telemetry mapping state in session metadata",
+    "global App Server initialize/initialized handshake fix"
+  ],
+  "current_blocker": {
+    "symptom": "Fresh local session after one completed prompt shows Context 100% and Turns 0",
+    "terminal_impact": "Interactive terminal remains connected and usable",
+    "must_verify": [
+      "interactive TUI and collector use the same App Server endpoint",
+      "collector maps to the exact same Codex thread",
+      "event thread IDs route to the correct Promptopus session",
+      "installed schema field used for current context occupancy",
+      "installed context percentage formula",
+      "turn/completed payload handling and deduplication",
+      "invalid telemetry displays Unavailable rather than 100%"
+    ]
+  },
+  "acceptance_test": {
+    "setup": "Create two new local sessions and complete exactly one prompt in each",
+    "expected": [
+      "Turns equals 1 on each corresponding card",
+      "Context is plausible or explicitly Unavailable",
+      "No invalid automatic 100%",
+      "No browser refresh required",
+      "Terminals remain interactive"
+    ]
+  },
+  "security": {
+    "temporary_token_included": false,
+    "action": "Rotate/revoke the temporary token shared during troubleshooting",
+    "public_exposure_allowed": false
+  },
+  "handoff_created_utc": "2026-08-04T12:08:14.632413+00:00"
+}

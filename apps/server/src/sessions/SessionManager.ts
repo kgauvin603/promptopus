@@ -1171,7 +1171,7 @@ export class SessionManager {
           cols: input.size.cols,
           rows: input.size.rows,
           mode: input.mode,
-          ...(this.options.localAppServerTelemetry && input.mode === "create-or-attach" && input.resumeStrategy === undefined ? { telemetry: { sessionId: input.sessionId } } : {}),
+          ...(this.options.localAppServerTelemetry && input.mode === "create-or-attach" ? { telemetry: { sessionId: input.sessionId } } : {}),
           ...(resume === undefined ? {} : { resume }),
           localPathExtra: this.options.localPathExtra ?? "",
           ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui })

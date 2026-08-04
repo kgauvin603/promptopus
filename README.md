@@ -163,11 +163,11 @@ The per-session actions remain distinct: `Save & close` exits Codex gracefully a
 Promptopus includes a compact usage summary on the dashboard:
 
 - Dashboard account usage, refreshed on startup, socket reconnect, manual Refresh, and every 10 minutes by default.
-- Per-session Context and Turns for newly created, telemetry-enabled local tmux sessions.
+- Per-session Context and Turns for telemetry-enabled local tmux sessions, including saved sessions resumed through Promptopus.
 
 For an opt-in local session, Promptopus starts one private Codex App Server and a companion loopback proxy. The interactive TUI connects through that proxy with `codex --remote ws://127.0.0.1:<port>`, so Promptopus observes the TUI-owned structured stream without parsing terminal output. `thread/tokenUsage/updated` supplies Context; `turn/completed` supplies deduplicated completed-turn counts.
 
-Start the backend with `npm run local:start:telemetry`, then create a **new local session without resuming** an existing Codex conversation. Sessions created before telemetry was enabled remain unavailable until recreated. SSH sessions remain unavailable in this phase. A telemetry failure never blocks the interactive terminal; the card shows `Telemetry unavailable` with a concise reason. Account usage remains supported through the independent, read-only `account/usage/read` request. Cached dashboard values are marked stale while the browser socket is disconnected.
+Start the backend with `npm run local:start:telemetry`, then create or resume a local session through Promptopus. On resume, Promptopus creates a private loopback App Server/proxy and runs `codex resume` through it, so the resumed thread can be mapped again. Context and turn events received after the resumed session reconnects are tracked; historical metrics from before telemetry was enabled are not reconstructed. SSH sessions remain unavailable in this phase. A telemetry failure never blocks the interactive terminal; the card shows `Telemetry unavailable` with a concise reason. Account usage remains supported through the independent, read-only `account/usage/read` request. Cached dashboard values are marked stale while the browser socket is disconnected.
 
 Configuration:
 

@@ -13,6 +13,7 @@ Read more:
 - [README](../README.md)
 - [macOS install guide](./INSTALL_MAC.md)
 - [Security model](../SECURITY.md)
+- [Project handoff archive (2026-08-04)](./handoffs/2026-08-04-promptopus-project-handoff/START_HERE.md) — historical product decisions, telemetry investigation notes, validation checklist, and visual references. Treat it as history; verify runtime and protocol details against the current code and installed Codex CLI.
 
 ## What is codex-mux?
 

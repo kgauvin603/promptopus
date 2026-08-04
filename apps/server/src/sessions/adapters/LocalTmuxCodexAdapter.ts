@@ -135,7 +135,7 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
       };
       if (this.options.resume) launchOptions.resume = this.options.resume;
       if (this.options.codexTui) launchOptions.codexTui = this.options.codexTui;
-      if (this.options.telemetry && this.options.mode !== "attach-existing" && this.options.resume === undefined) {
+      if (this.options.telemetry && this.options.mode !== "attach-existing") {
         try {
           const telemetry = await startLocalAppServerTelemetry({
             sessionId: this.options.telemetry.sessionId,
