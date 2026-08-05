@@ -109,7 +109,10 @@ class TelemetryProxy {
       if (upstream.readyState === WebSocket.OPEN) upstream.send(raw, { binary: isBinary });
       else if (upstream.readyState === WebSocket.CONNECTING) pendingMessages.push({ raw, isBinary });
     };
-    downstream.on("message", forwardToUpstream);
+    downstream.on("message", (raw, isBinary) => {
+      this.handleTuiRequest(String(raw));
+      forwardToUpstream(raw, isBinary);
+    });
     upstream.on("open", () => {
       for (const message of pendingMessages) upstream.send(message.raw, { binary: message.isBinary });
       pendingMessages.length = 0;
@@ -138,11 +141,7 @@ class TelemetryProxy {
       // This App Server is private to exactly one Promptopus session, so its
       // first TUI-created thread is the authoritative binding. Do not create
       // or discover threads through the account-wide thread list.
-      if (!this.threadId && threadId) {
-        this.threadId = threadId;
-        this.options.onState("connected");
-        this.options.onEvent({ kind: "thread", method: "promptopus/telemetry/mapped", summary: "Codex TUI thread mapped", details: { threadId } });
-      }
+      if (threadId) this.mapThread(threadId);
       return;
     }
     if ((message.method === "thread/tokenUsage/updated" || message.method === "turn/completed") && this.isMappedThread(message.params)) {
@@ -159,6 +158,28 @@ class TelemetryProxy {
     return stringValue(objectValue(params)?.threadId) === this.threadId;
   }
 
+  private handleTuiRequest(raw: string): void {
+    const threadId = threadIdFromTuiResumeRequest(raw);
+    if (threadId) this.mapThread(threadId);
+  }
+
+  private mapThread(threadId: string): void {
+    if (this.threadId) return;
+    // A resumed TUI does not emit thread/started. Its thread/resume request
+    // carries the exact thread ID, which is the same authoritative mapping
+    // without relying on card state, CWD, or a thread list.
+    this.threadId = threadId;
+    this.options.onState("connected");
+    this.options.onEvent({ kind: "thread", method: "promptopus/telemetry/mapped", summary: "Codex TUI thread mapped", details: { threadId } });
+  }
+
+}
+
+export function threadIdFromTuiResumeRequest(raw: string): string | undefined {
+  let message: { method?: unknown; params?: unknown };
+  try { message = JSON.parse(raw) as typeof message; } catch { return undefined; }
+  if (message.method !== "thread/resume") return undefined;
+  return stringValue(objectValue(message.params)?.threadId);
 }
 
 async function allocateLoopbackPort(): Promise<number> {

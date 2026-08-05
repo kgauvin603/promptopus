@@ -993,6 +993,7 @@ export class SessionManager {
         managed.summary = { ...managed.summary, telemetry: { state: "connected", threadId, transport: "local", lastEventAt: new Date().toISOString() } };
         this.persist(managed.summary);
         this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+        this.broadcast(sessionId, { type: "usageMetricsUpdated", usageMetrics: this.usageMetrics() });
         return;
       }
       const changed = this.usageTelemetry.handleStructuredEvent(sessionId, event);

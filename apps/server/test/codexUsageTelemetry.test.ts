@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CodexUsageTelemetry, normalizeAccountUsage } from "../src/telemetry/codexUsageTelemetry.js";
+import { threadIdFromTuiResumeRequest } from "../src/telemetry/LocalAppServerTelemetry.js";
 import type { SessionSummary } from "@codex-mux/shared/protocol";
+
+test("resume requests provide the exact TUI thread for local telemetry mapping", () => {
+  assert.equal(
+    threadIdFromTuiResumeRequest(JSON.stringify({ method: "thread/resume", params: { threadId: "thread-resumed-1" } })),
+    "thread-resumed-1"
+  );
+  assert.equal(threadIdFromTuiResumeRequest(JSON.stringify({ method: "thread/resume", params: {} })), undefined);
+  assert.equal(threadIdFromTuiResumeRequest(JSON.stringify({ method: "thread/start", params: { threadId: "thread-new" } })), undefined);
+  assert.equal(threadIdFromTuiResumeRequest("not json"), undefined);
+});
 
 test("telemetry records context and completed turns only for the mapped TUI thread", () => {
   const telemetry = new CodexUsageTelemetry({ enabled: true, accountUsageRefreshMinutes: 10 });
