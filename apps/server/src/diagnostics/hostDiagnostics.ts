@@ -6,7 +6,7 @@ import type {
   HostDiagnosticCheck,
   HostDiagnosticCheckName,
   HostDiagnosticResult
-} from "@codex-mux/shared/protocol";
+} from "@promptopus/shared/protocol";
 import type { HostConfig, HostRegistry } from "../config/hostRegistry.js";
 import { resolveCodexCommand, resolveTmuxExecutable } from "../config/localCommands.js";
 import { buildSshBaseArgs, buildSshTargetArgs, resolveSshExecutable } from "../sessions/adapters/SshTmuxCodexAdapter.js";

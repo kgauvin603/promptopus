@@ -106,7 +106,7 @@ The app does not trust browser-provided hostnames, cwd values, terminal sizes, s
 
 ## Rotate Owner Token
 
-1. Stop codex-mux: stop the terminal process, or run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.codex-mux.local.plist` if installed as a LaunchAgent.
+1. Stop codex-mux: stop the terminal process, or run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.promptopus.local.plist` if installed as a LaunchAgent.
 2. Generate a replacement token locally:
 
    ```bash

@@ -1,7 +1,7 @@
 import { spawn as spawnProcess, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import type { ResumeStrategy } from "@codex-mux/shared/protocol";
+import type { ResumeStrategy } from "@promptopus/shared/protocol";
 import type { HostConfig } from "../../config/hostRegistry.js";
 import type { CodexTuiLaunchConfig } from "../codexTuiConfig.js";
 import { applyCodexTuiLaunchOverrides } from "../codexTuiConfig.js";

@@ -31,9 +31,9 @@
       "id": "local-codex-mux",
       "label": "Local codex-mux Project",
       "adapter": "local-tmux-codex",
-      "defaultCwd": "/Users/you/Projects/codex-mux",
+      "defaultCwd": "/Users/you/Projects/promptopus",
       "allowedCwds": [
-        "/Users/you/Projects/codex-mux"
+        "/Users/you/Projects/promptopus"
       ],
       "codexCommand": "codex",
       "tmuxPrefix": "codex-mux-local",

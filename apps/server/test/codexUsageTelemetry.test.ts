@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CodexUsageTelemetry, normalizeAccountUsage } from "../src/telemetry/codexUsageTelemetry.js";
 import { threadIdFromTuiResumeRequest } from "../src/telemetry/LocalAppServerTelemetry.js";
-import type { SessionSummary } from "@codex-mux/shared/protocol";
+import type { SessionSummary } from "@promptopus/shared/protocol";
 
 test("resume requests provide the exact TUI thread for local telemetry mapping", () => {
   assert.equal(

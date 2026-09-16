@@ -13,7 +13,7 @@ export function findRepoRoot(start = process.cwd()) {
     if (fs.existsSync(packageJsonPath)) {
       try {
         const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
-        if (packageJson?.name === "codex-mux") return current;
+        if (packageJson?.name === "promptopus") return current;
       } catch {
         // Keep walking upward.
       }

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
-import { PROTOCOL_VERSION, type ServerToClientMessage } from "@codex-mux/shared/protocol";
+import { PROTOCOL_VERSION, type ServerToClientMessage } from "@promptopus/shared/protocol";
 import { buildApp } from "../src/app.js";
 import type { AppEnv } from "../src/config/env.js";
 

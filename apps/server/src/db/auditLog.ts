@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AdapterKind } from "@codex-mux/shared/protocol";
+import type { AdapterKind } from "@promptopus/shared/protocol";
 
 export type AuditResult = "success" | "failure" | "skipped";
 

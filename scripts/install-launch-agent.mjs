@@ -5,11 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-const LABEL = "com.codex-mux.local";
+const LABEL = "com.promptopus.local";
+const LEGACY_LABEL = "com.codex-mux.local";
 
 const repoRoot = findRepoRoot(process.cwd());
 const launchAgentsDir = path.join(os.homedir(), "Library", "LaunchAgents");
 const plistPath = path.join(launchAgentsDir, `${LABEL}.plist`);
+const legacyPlistPath = path.join(launchAgentsDir, `${LEGACY_LABEL}.plist`);
 const logsDir = path.join(repoRoot, ".local", "logs");
 const serverEntry = path.join(repoRoot, "apps", "server", "dist", "index.js");
 const webIndex = path.join(repoRoot, "apps", "web", "dist", "index.html");
@@ -38,6 +40,12 @@ fs.writeFileSync(plistPath, plist, { encoding: "utf8", mode: 0o644 });
 
 const domain = `gui/${process.getuid?.() ?? execFileSync("id", ["-u"], { encoding: "utf8" }).trim()}`;
 try {
+  execFileSync("launchctl", ["bootout", domain, legacyPlistPath], { stdio: "ignore" });
+} catch {
+  // The legacy service may not be loaded.
+}
+if (fs.existsSync(legacyPlistPath)) fs.unlinkSync(legacyPlistPath);
+try {
   execFileSync("launchctl", ["bootout", domain, plistPath], { stdio: "ignore" });
 } catch {
   // The service may not be loaded yet.
@@ -60,14 +68,14 @@ function findRepoRoot(start) {
     if (fs.existsSync(packageJsonPath)) {
       try {
         const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
-        if (packageJson?.name === "codex-mux") return current;
+        if (packageJson?.name === "promptopus") return current;
       } catch {
         // Keep walking upward.
       }
     }
 
     const parent = path.dirname(current);
-    if (parent === current) fail("Could not find codex-mux repository root.");
+    if (parent === current) fail("Could not find Promptopus repository root.");
     current = parent;
   }
 }
@@ -80,8 +88,8 @@ function plistXml(options) {
     // launchd starts with only the system PATH. Codex plugins (including
     // Data Analytics) invoke `node`, so include the standard Homebrew paths.
     PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-    // Local App Server telemetry is intentionally enabled for the login service.
-    // The service binds only to loopback; SSH session telemetry remains unsupported.
+    // Telemetry App Servers are enabled for local and SSH/tmux sessions. The local
+    // App Server binds only to loopback and SSH sessions use a reverse loopback tunnel.
     PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY: "true"
   };
 

@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import type { AdapterKind, HostDiagnosticCheck, HostDiagnosticResult, HostSummary, LocalProjectSummary, SshKeySummary } from "@codex-mux/shared/protocol";
+import type { AdapterKind, HostDiagnosticCheck, HostDiagnosticResult, HostSummary, LocalProjectSummary, SshKeySummary } from "@promptopus/shared/protocol";
 import { deleteHost, saveHost, testHost, type HostFormPayload } from "../api/client.js";
 
 interface Props {

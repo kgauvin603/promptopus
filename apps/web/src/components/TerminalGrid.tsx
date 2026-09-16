@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
-import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, SessionUsageSummary, TerminalLayoutConfiguration, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, SessionUsageSummary, TerminalLayoutConfiguration, TerminalSize } from "@promptopus/shared/protocol";
 import type { ConnectionState, SendPromptInput } from "../hooks/useTerminalSocket.js";
 import type { PromptSendStatus } from "../hooks/useTerminalSocket.js";
 import { TerminalPane } from "./TerminalPane.js";

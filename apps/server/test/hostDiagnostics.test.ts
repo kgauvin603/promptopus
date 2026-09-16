@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { HostDiagnosticCheck } from "@codex-mux/shared/protocol";
+import type { HostDiagnosticCheck } from "@promptopus/shared/protocol";
 import { HostRegistry } from "../src/config/hostRegistry.js";
 import { resolveTmuxExecutable } from "../src/config/localCommands.js";
 import {
@@ -90,7 +90,7 @@ test("SSH classifier maps remote dependency failures to specific categories", ()
 test("SSH classifier redacts managed private key paths", () => {
   const failure = classifySshDiagnosticError({
     code: 255,
-    stderr: "Load key /Users/you/Projects/codex-mux/.local/ssh-keys/my-remote-key.key: bad permissions"
+    stderr: "Load key /Users/you/Projects/promptopus/.local/ssh-keys/my-remote-key.key: bad permissions"
   }, {
     checkName: "ssh-connect",
     target

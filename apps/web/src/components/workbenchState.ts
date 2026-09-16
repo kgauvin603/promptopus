@@ -1,4 +1,4 @@
-import type { SessionStatus, SessionSummary } from "@codex-mux/shared/protocol";
+import type { SessionStatus, SessionSummary } from "@promptopus/shared/protocol";
 
 export const DEFAULT_MAX_LIVE_SESSIONS = 6;
 export const DEFAULT_COLLAPSE_INACTIVE_SESSIONS = true;

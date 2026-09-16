@@ -1,4 +1,4 @@
-import type { AccountUsageSummary, SessionSummary, SessionUsageSummary, UsageMetricsConfiguration, UsageMetricsSnapshot } from "@codex-mux/shared/protocol";
+import type { AccountUsageSummary, SessionSummary, SessionUsageSummary, UsageMetricsConfiguration, UsageMetricsSnapshot } from "@promptopus/shared/protocol";
 import type { StructuredProcessEvent } from "../sessions/TerminalProcess.js";
 
 export interface AccountUsageProvider {

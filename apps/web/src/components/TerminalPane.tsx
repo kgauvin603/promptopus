@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, SessionUsageSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, PromptThresholdConfiguration, SessionSummary, SessionUsageSummary, TerminalSize } from "@promptopus/shared/protocol";
 import type { PromptSendStatus, SendPromptInput } from "../hooks/useTerminalSocket.js";
 import {
   buildReferencePrompt,

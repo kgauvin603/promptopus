@@ -8,10 +8,10 @@ import { fileURLToPath } from "node:url";
 
 const runtime = await import("../../../scripts/lib/local-runtime.mjs");
 
-test("local runtime detects the codex-mux repo root from a child directory", async () => {
-  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "codex-mux-root-test-"));
+test("local runtime detects the Promptopus repo root from a child directory", async () => {
+  const repoRoot = await mkdtemp(path.join(os.tmpdir(), "promptopus-root-test-"));
   try {
-    await writeFile(path.join(repoRoot, "package.json"), JSON.stringify({ name: "codex-mux" }));
+    await writeFile(path.join(repoRoot, "package.json"), JSON.stringify({ name: "promptopus" }));
     const child = path.join(repoRoot, "apps", "server");
     await mkdir(child, { recursive: true });
     assert.equal(runtime.findStrictRepoRoot(child), repoRoot);

@@ -1,6 +1,6 @@
 # Start Here: codex-mux on macOS
 
-Repository: https://github.com/kgauvin603/codex-mux
+Repository: https://github.com/kgauvin603/promptopus
 
 Tested assumption: codex-mux runs locally on your MacBook and binds to
 `127.0.0.1` by default.
@@ -61,8 +61,8 @@ codex
 Clone and build:
 
 ```bash
-git clone https://github.com/kgauvin603/codex-mux.git
-cd codex-mux
+git clone https://github.com/kgauvin603/promptopus.git
+cd promptopus
 npm install
 npm run init:local
 npm run doctor

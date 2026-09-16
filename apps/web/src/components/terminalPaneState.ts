@@ -1,4 +1,4 @@
-import { isTerminalSize, type SessionStatus, type SessionSummary, type TerminalSize } from "@codex-mux/shared/protocol";
+import { isTerminalSize, type SessionStatus, type SessionSummary, type TerminalSize } from "@promptopus/shared/protocol";
 
 export const PAUSED_OUTPUT_CHUNK_LIMIT = 500;
 export const DEFAULT_TERMINAL_SIZE: TerminalSize = { cols: 120, rows: 32 };

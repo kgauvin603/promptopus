@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { LocalProjectSummary } from "@codex-mux/shared/protocol";
+import type { LocalProjectSummary } from "@promptopus/shared/protocol";
 import type { HostRegistry } from "./hostRegistry.js";
 import { isLocalPathAllowed, normalizeLocalPath } from "../utils/safeNames.js";
 

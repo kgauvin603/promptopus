@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { z } from "zod";
-import type { SshKeySummary } from "@codex-mux/shared/protocol";
+import type { SshKeySummary } from "@promptopus/shared/protocol";
 import { assertSafeSlug, assertSafeUploadFilename, sanitizeId } from "../utils/safeNames.js";
 
 export const DEFAULT_SSH_KEY_REGISTRY_FILE = "./config/ssh-keys.local.json";

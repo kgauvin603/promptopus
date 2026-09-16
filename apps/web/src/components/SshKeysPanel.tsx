@@ -1,5 +1,5 @@
 import { FormEvent, useState } from "react";
-import type { SshKeySummary } from "@codex-mux/shared/protocol";
+import type { SshKeySummary } from "@promptopus/shared/protocol";
 import { deleteSshKey, importSshKey } from "../api/client.js";
 
 interface Props {

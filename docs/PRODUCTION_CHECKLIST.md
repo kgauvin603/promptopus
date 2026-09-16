@@ -82,19 +82,19 @@ npm run launch-agent:install
 Check:
 
 ```bash
-launchctl print gui/$(id -u)/com.codex-mux.local
+launchctl print gui/$(id -u)/com.promptopus.local
 ```
 
 Restart:
 
 ```bash
-launchctl kickstart -k gui/$(id -u)/com.codex-mux.local
+launchctl kickstart -k gui/$(id -u)/com.promptopus.local
 ```
 
 Stop:
 
 ```bash
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.codex-mux.local.plist
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.promptopus.local.plist
 ```
 
 Uninstall:

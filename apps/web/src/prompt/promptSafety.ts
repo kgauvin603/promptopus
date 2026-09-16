@@ -1,4 +1,4 @@
-import type { CodexContextStatus, PromptThresholdConfiguration, PromptWarningSeverity } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, PromptThresholdConfiguration, PromptWarningSeverity } from "@promptopus/shared/protocol";
 
 export interface PromptMetrics {
   normalizedText: string;

@@ -29,7 +29,7 @@ export function findRepoRoot(start: string): string {
 
     if (fs.existsSync(packageJsonPath)) {
       const packageInfo = readPackageInfo(packageJsonPath);
-      if (packageInfo.name === "codex-mux" || packageInfo.hasWorkspaces) {
+      if (packageInfo.name === "promptopus" || packageInfo.hasWorkspaces) {
         return current;
       }
     }

@@ -44,8 +44,8 @@ codex
 ```bash
 mkdir -p /Users/you/Projects
 cd /Users/you/Projects
-git clone https://github.com/kgauvin603/codex-mux.git
-cd codex-mux
+git clone https://github.com/kgauvin603/promptopus.git
+cd promptopus
 ```
 
 ## App setup

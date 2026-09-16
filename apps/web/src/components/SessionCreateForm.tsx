@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import type { CodexResumeMemory, HostDiagnosticCheck, HostSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { CodexResumeMemory, HostDiagnosticCheck, HostSummary, TerminalSize } from "@promptopus/shared/protocol";
 import type { CreateSessionOptions, PreflightFailure } from "../hooks/useTerminalSocket.js";
 import { isAtLiveSessionLimit, maxLiveSessionsMessage } from "./workbenchState.js";
 

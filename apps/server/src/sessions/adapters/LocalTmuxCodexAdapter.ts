@@ -1,5 +1,5 @@
 import { spawn as spawnProcess } from "node:child_process";
-import type { ResumeStrategy } from "@codex-mux/shared/protocol";
+import type { ResumeStrategy } from "@promptopus/shared/protocol";
 import type { HostConfig } from "../../config/hostRegistry.js";
 import { localCommandEnv, resolveCodexCommand, resolveTmuxExecutable } from "../../config/localCommands.js";
 import { normalizeLocalPath, parseCodexCommand, sanitizeTmuxName, shellQuote } from "../../utils/safeNames.js";

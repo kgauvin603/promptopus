@@ -2,7 +2,7 @@
 
 Suggested GitHub link:
 
-https://github.com/kgauvin603/codex-mux/blob/main/docs/START_HERE.md
+https://github.com/kgauvin603/promptopus/blob/main/docs/START_HERE.md
 
 Note: replace "I built" wording if you prefer a less personal voice.
 
@@ -16,7 +16,7 @@ saved hosts and keys locally, and resume named sessions without exposing the app
 to the public internet.
 
 Install guide:
-https://github.com/kgauvin603/codex-mux/blob/main/docs/START_HERE.md
+https://github.com/kgauvin603/promptopus/blob/main/docs/START_HERE.md
 
 #Codex #DeveloperTools #TypeScript #MacOS #OpenSource
 
@@ -35,6 +35,6 @@ bind address is `127.0.0.1`, and the docs call out the security model clearly:
 do not expose it publicly.
 
 Start here:
-https://github.com/kgauvin603/codex-mux/blob/main/docs/START_HERE.md
+https://github.com/kgauvin603/promptopus/blob/main/docs/START_HERE.md
 
 #Codex #DeveloperTools #Terminal #TypeScript #MacOS #OpenSource

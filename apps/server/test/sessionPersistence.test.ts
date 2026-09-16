@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import DatabaseConstructor from "better-sqlite3";
-import type { SessionSummary, TerminalSize } from "@codex-mux/shared/protocol";
+import type { SessionSummary, TerminalSize } from "@promptopus/shared/protocol";
 import { AuditLog } from "../src/db/auditLog.js";
 import { SessionStore } from "../src/db/sessionStore.js";
 import { HostRegistry } from "../src/config/hostRegistry.js";

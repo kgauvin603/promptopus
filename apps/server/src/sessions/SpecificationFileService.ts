@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { SavedSpecificationSummary, SessionSummary } from "@codex-mux/shared/protocol";
+import type { SavedSpecificationSummary, SessionSummary } from "@promptopus/shared/protocol";
 import type { HostRegistry } from "../config/hostRegistry.js";
 
 export interface SaveSpecificationInput {

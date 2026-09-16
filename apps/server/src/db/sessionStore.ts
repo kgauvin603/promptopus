@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import DatabaseConstructor from "better-sqlite3";
 import type BetterSqlite3 from "better-sqlite3";
-import type { AdapterKind, CodexResumeMemory, ResumeMemorySource, ResumeMemoryStatus, ResumeStrategy, SessionStatus, SessionSummary, SessionTelemetrySummary } from "@codex-mux/shared/protocol";
+import type { AdapterKind, CodexResumeMemory, ResumeMemorySource, ResumeMemoryStatus, ResumeStrategy, SessionStatus, SessionSummary, SessionTelemetrySummary } from "@promptopus/shared/protocol";
 import type { AuditEventRecord } from "./auditLog.js";
 
 const SCHEMA_VERSION = 5;

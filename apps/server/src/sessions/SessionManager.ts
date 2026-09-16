@@ -1,6 +1,6 @@
 import { nanoid } from "nanoid";
-import type { CodexContextStatus, CodexResumeMemory, HostDiagnosticResult, PromptThresholdConfiguration, ResumeStrategy, SavedSpecificationSummary, ServerToClientMessage, SessionSummary, TerminalLayoutConfiguration, TerminalSize, UsageMetricsSnapshot } from "@codex-mux/shared/protocol";
-import { isTerminalSize, PROTOCOL_VERSION } from "@codex-mux/shared/protocol";
+import type { CodexContextStatus, CodexResumeMemory, HostDiagnosticResult, PromptThresholdConfiguration, ResumeStrategy, SavedSpecificationSummary, ServerToClientMessage, SessionSummary, TerminalLayoutConfiguration, TerminalSize, UsageMetricsSnapshot } from "@promptopus/shared/protocol";
+import { isTerminalSize, PROTOCOL_VERSION } from "@promptopus/shared/protocol";
 import type { AuditLog } from "../db/auditLog.js";
 import type { SessionStore } from "../db/sessionStore.js";
 import type { HostRegistry } from "../config/hostRegistry.js";

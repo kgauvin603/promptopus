@@ -1,4 +1,4 @@
-import type { CodexResumeMemory, HostDiagnosticResult, HostSummary, LocalProjectSummary, SessionSummary, SshKeySummary } from "@codex-mux/shared/protocol";
+import type { CodexResumeMemory, HostDiagnosticResult, HostSummary, LocalProjectSummary, SessionSummary, SshKeySummary } from "@promptopus/shared/protocol";
 
 export class RestApiError extends Error {
   constructor(

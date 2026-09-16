@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import type { AccountUsageSummary, SessionUsageSummary } from "@codex-mux/shared/protocol";
+import type { AccountUsageSummary, SessionUsageSummary } from "@promptopus/shared/protocol";
 import { accountUsageDisplay, completedTurnsDisplay, contextUsageDisplay, formatTokenCount } from "../src/usage/usageFormatting.js";
 
 test("context usage displays available percentage and critical state", () => {

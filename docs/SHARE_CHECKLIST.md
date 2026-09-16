@@ -31,7 +31,7 @@ private project names, real host IPs, or real Codex resume IDs.
 - Verify [INSTALL_MAC.md](./INSTALL_MAC.md) renders on GitHub.
 - Verify [SECURITY.md](../SECURITY.md) renders on GitHub.
 - Verify the LinkedIn link points to:
-  `https://github.com/kgauvin603/codex-mux/blob/main/docs/START_HERE.md`
+  `https://github.com/kgauvin603/promptopus/blob/main/docs/START_HERE.md`
 
 ## Do not commit
 

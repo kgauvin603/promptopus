@@ -1,8 +1,8 @@
 import type { IncomingMessage } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import type { RawData } from "ws";
-import type { ClientToServerMessage, HostDiagnosticResult, ServerToClientMessage } from "@codex-mux/shared/protocol";
-import { isTerminalSize } from "@codex-mux/shared/protocol";
+import type { ClientToServerMessage, HostDiagnosticResult, ServerToClientMessage } from "@promptopus/shared/protocol";
+import { isTerminalSize } from "@promptopus/shared/protocol";
 import type { OwnerTokenAuth } from "../auth/ownerToken.js";
 import { SavedSpecificationReferenceSendError, type SessionManager } from "../sessions/SessionManager.js";
 import { toErrorMessage } from "../utils/assert.js";

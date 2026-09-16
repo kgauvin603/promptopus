@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import type { CodexResumeMemory, HostSummary } from "@codex-mux/shared/protocol";
+import type { CodexResumeMemory, HostSummary } from "@promptopus/shared/protocol";
 import { importResumeMemory } from "../api/client.js";
 
 interface Props {

@@ -15,7 +15,7 @@ import {
   type TerminalLayoutConfiguration,
   type TerminalSize,
   type UsageMetricsSnapshot
-} from "@codex-mux/shared/protocol";
+} from "@promptopus/shared/protocol";
 import { fetchHosts, fetchLocalProjects, fetchResumeMemory, fetchSshKeys, RestApiError } from "../api/client.js";
 import { DEFAULT_CODEX_CONTEXT_STATUS, DEFAULT_PROMPT_THRESHOLDS } from "../prompt/promptSafety.js";
 

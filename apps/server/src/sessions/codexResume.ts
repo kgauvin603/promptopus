@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { CodexResumeMemory, ResumeStrategy } from "@codex-mux/shared/protocol";
+import type { CodexResumeMemory, ResumeStrategy } from "@promptopus/shared/protocol";
 import { normalizeRemotePath } from "../utils/safeNames.js";
 
 const SAFE_RESUME_ARG = /^[A-Za-z0-9._:/-]{1,200}$/;

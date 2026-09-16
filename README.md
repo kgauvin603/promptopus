@@ -2,7 +2,7 @@
 
 Promptopus is a local-only browser workbench for running multiple interactive Codex CLI sessions across local Mac projects and remote SSH/tmux hosts. It is designed for a single trusted MacBook operator who wants a stable terminal-first control plane for parallel Codex work.
 
-Compatibility note: the repository, npm package, commands, environment variables, socket protocol, tmux prefixes, and persisted internal identifiers may still use `codex-mux`. Those names are intentionally retained so existing local installs and session state continue to work.
+Legacy note: Promptopus was originally developed as `codex-mux`; the repository was renamed while preserving its Git history. The `CODEX_MUX_*` environment variables, socket protocol, tmux prefixes, and persisted internal identifiers remain for backward compatibility with existing local installs and session state.
 
 **Start here:** [Mac install and first session](./docs/START_HERE.md)
 
@@ -23,8 +23,8 @@ Compatibility note: the repository, npm package, commands, environment variables
 ## Quick commands
 
 ```bash
-git clone https://github.com/kgauvin603/codex-mux.git
-cd codex-mux
+git clone https://github.com/kgauvin603/promptopus.git
+cd promptopus
 npm install
 npm run init:local
 npm run doctor
@@ -90,8 +90,8 @@ From your MacBook, use development mode while changing the app:
 ```bash
 mkdir -p ~/Projects
 cd ~/Projects
-unzip ~/Downloads/codex-mux.zip
-cd codex-mux
+unzip ~/Downloads/promptopus.zip
+cd promptopus
 npm install
 npm run init:local
 npm run doctor
@@ -358,7 +358,7 @@ npm run resume:import -- \
 First time:
 
 ```bash
-cd ~/Projects/codex-mux
+cd ~/Projects/promptopus
 npm install
 npm run init:local
 npm run build
@@ -369,40 +369,40 @@ npm run local:start
 After reboot, start with either:
 
 ```bash
-cd ~/Projects/codex-mux
+cd ~/Projects/promptopus
 npm run local:start
 ```
 
 or double-click:
 
 ```text
-~/Projects/codex-mux-start.command
+~/Projects/promptopus-start.command
 ```
 
 Stop without deleting state:
 
 ```bash
-cd ~/Projects/codex-mux
+cd ~/Projects/promptopus
 npm run local:stop
 ```
 
 or double-click:
 
 ```text
-~/Projects/codex-mux-stop.command
+~/Projects/promptopus-stop.command
 ```
 
 Save Codex resume signatures before stopping:
 
 ```bash
-cd ~/Projects/codex-mux
+cd ~/Projects/promptopus
 npm run local:save-stop
 ```
 
 or double-click:
 
 ```text
-~/Projects/codex-mux-save-stop.command
+~/Projects/promptopus-save-stop.command
 ```
 
 Normal `local:stop` is detach-only and non-destructive: it stops the local web/backend server, persists session metadata, and leaves remote tmux sessions alone where possible. It does not send `/quit`, does not kill remote tmux sessions, does not delete saved hosts, does not delete uploaded keys, and does not delete Codex resume memory. Use `local:save-stop` when you intentionally want active Codex sessions to receive `/quit` so resume memory can be captured before the local server stops.
@@ -410,15 +410,15 @@ Normal `local:stop` is detach-only and non-destructive: it stops the local web/b
 The wrapper installer creates these clickable files in `~/Projects`:
 
 ```text
-~/Projects/codex-mux-start.command
-~/Projects/codex-mux-start-telemetry.command
-~/Projects/codex-mux-stop.command
-~/Projects/codex-mux-restart.command
-~/Projects/codex-mux-status.command
-~/Projects/codex-mux-save-stop.command
+~/Projects/promptopus-start.command
+~/Projects/promptopus-start-telemetry.command
+~/Projects/promptopus-stop.command
+~/Projects/promptopus-restart.command
+~/Projects/promptopus-status.command
+~/Projects/promptopus-save-stop.command
 ```
 
-`codex-mux-start-telemetry.command` launches `local:start:telemetry`, which enables per-session Context and Turns for newly created local sessions without changing `.env.local`. The wrappers contain only `cd ~/Projects/codex-mux` and the matching `npm run local:*` command. They do not contain owner tokens, private key paths, private key contents, or resume signatures.
+`promptopus-start-telemetry.command` launches `local:start:telemetry`, which enables per-session Context and Turns for newly created local sessions without changing `.env.local`. The wrappers contain only `cd ~/Projects/promptopus` and the matching `npm run local:*` command. They do not contain owner tokens, private key paths, private key contents, or resume signatures.
 
 ### macOS Applications launcher
 
@@ -460,7 +460,7 @@ For the full owner runbook, use `docs/PRODUCTION_CHECKLIST.md`.
 
 ## macOS LaunchAgent
 
-The LaunchAgent runs Promptopus as your user at login without `sudo`. It forces `CODEX_MUX_HOST=127.0.0.1`, supplies Homebrew and system command paths for Codex and its plugins, enables local App Server telemetry for local sessions, writes logs under `.local/logs`, and runs the compiled backend directly. SSH session telemetry remains unavailable.
+The LaunchAgent runs Promptopus as your user at login without `sudo`. It forces `CODEX_MUX_HOST=127.0.0.1`, supplies Homebrew and system command paths for Codex and its plugins, enables App Server telemetry for local and SSH/tmux sessions, writes logs under `.local/logs`, and runs the compiled backend directly.
 
 Install and start:
 
@@ -472,26 +472,26 @@ npm run launch-agent:install
 Check status:
 
 ```bash
-launchctl print gui/$(id -u)/com.codex-mux.local
+launchctl print gui/$(id -u)/com.promptopus.local
 ```
 
 Stop:
 
 ```bash
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.codex-mux.local.plist
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.promptopus.local.plist
 ```
 
 Start:
 
 ```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.codex-mux.local.plist
-launchctl kickstart -k gui/$(id -u)/com.codex-mux.local
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.promptopus.local.plist
+launchctl kickstart -k gui/$(id -u)/com.promptopus.local
 ```
 
 Restart:
 
 ```bash
-launchctl kickstart -k gui/$(id -u)/com.codex-mux.local
+launchctl kickstart -k gui/$(id -u)/com.promptopus.local
 ```
 
 Uninstall:

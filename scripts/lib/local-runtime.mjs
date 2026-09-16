@@ -14,12 +14,21 @@ export const PRESERVED_STATE_PATHS = [
 ];
 
 export const WRAPPER_SPECS = [
-  ["codex-mux-start.command", "local:start"],
-  ["codex-mux-start-telemetry.command", "local:start:telemetry"],
-  ["codex-mux-stop.command", "local:stop"],
-  ["codex-mux-restart.command", "local:restart"],
-  ["codex-mux-status.command", "local:status"],
-  ["codex-mux-save-stop.command", "local:save-stop"]
+  ["promptopus-start.command", "local:start"],
+  ["promptopus-start-telemetry.command", "local:start:telemetry"],
+  ["promptopus-stop.command", "local:stop"],
+  ["promptopus-restart.command", "local:restart"],
+  ["promptopus-status.command", "local:status"],
+  ["promptopus-save-stop.command", "local:save-stop"]
+];
+
+const LEGACY_WRAPPER_FILENAMES = [
+  "codex-mux-start.command",
+  "codex-mux-start-telemetry.command",
+  "codex-mux-stop.command",
+  "codex-mux-restart.command",
+  "codex-mux-status.command",
+  "codex-mux-save-stop.command"
 ];
 
 const DEFAULT_PORT = 4321;
@@ -35,7 +44,7 @@ export function findStrictRepoRoot(start = process.cwd()) {
     if (fs.existsSync(packageJsonPath)) {
       try {
         const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8"));
-        if (packageJson?.name === "codex-mux") return current;
+        if (packageJson?.name === "promptopus") return current;
       } catch {
         // Keep walking upward.
       }
@@ -43,7 +52,7 @@ export function findStrictRepoRoot(start = process.cwd()) {
 
     const parent = path.dirname(current);
     if (parent === current) {
-      throw new Error("Could not find the codex-mux repository root. Run this from ~/Projects/codex-mux.");
+      throw new Error("Could not find the Promptopus repository root. Run this from ~/Projects/promptopus.");
     }
     current = parent;
   }
@@ -438,6 +447,13 @@ export function installProjectWrappers(root, options = {}) {
     written.push(wrapperPath);
     log(`Installed ${wrapperPath}`);
   }
+  for (const filename of LEGACY_WRAPPER_FILENAMES) {
+    const wrapperPath = path.join(parent, filename);
+    if (fs.existsSync(wrapperPath)) {
+      fs.rmSync(wrapperPath);
+      log(`Removed legacy ${wrapperPath}`);
+    }
+  }
   return written;
 }
 
@@ -445,7 +461,7 @@ export function uninstallProjectWrappers(root, options = {}) {
   const log = options.log ?? console.log;
   const parent = path.dirname(root);
   const removed = [];
-  for (const [filename] of WRAPPER_SPECS) {
+  for (const filename of [...WRAPPER_SPECS.map(([name]) => name), ...LEGACY_WRAPPER_FILENAMES]) {
     const wrapperPath = path.join(parent, filename);
     fs.rmSync(wrapperPath, { force: true });
     removed.push(wrapperPath);

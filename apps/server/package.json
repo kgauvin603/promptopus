@@ -1,5 +1,5 @@
 {
-  "name": "@codex-mux/server",
+  "name": "@promptopus/server",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -11,7 +11,7 @@
     "test": "tsx --test test/**/*.test.ts"
   },
   "dependencies": {
-    "@codex-mux/shared": "0.1.0",
+    "@promptopus/shared": "0.1.0",
     "@fastify/cors": "^11.0.1",
     "@fastify/static": "^9.1.3",
     "better-sqlite3": "^12.10.0",

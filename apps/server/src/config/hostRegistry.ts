@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AdapterKind, HostSummary } from "@codex-mux/shared/protocol";
+import type { AdapterKind, HostSummary } from "@promptopus/shared/protocol";
 import {
   assertSafeHostAddress,
   assertSafeSlug,

@@ -1,4 +1,4 @@
-import type { AccountUsageSummary, SessionUsageSummary } from "@codex-mux/shared/protocol";
+import type { AccountUsageSummary, SessionUsageSummary } from "@promptopus/shared/protocol";
 
 export interface ContextUsageDisplay {
   label: string;

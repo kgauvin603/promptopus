@@ -1,4 +1,4 @@
-import type { AppServerEvent } from "@codex-mux/shared/protocol";
+import type { AppServerEvent } from "@promptopus/shared/protocol";
 
 export interface TerminalExit {
   exitCode: number | null;
