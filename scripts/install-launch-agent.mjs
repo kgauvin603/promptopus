@@ -76,7 +76,13 @@ function plistXml(options) {
   const env = {
     NODE_ENV: "production",
     CODEX_MUX_HOST: "127.0.0.1",
-    CODEX_MUX_ALLOW_NON_LOOPBACK: "false"
+    CODEX_MUX_ALLOW_NON_LOOPBACK: "false",
+    // launchd starts with only the system PATH. Codex plugins (including
+    // Data Analytics) invoke `node`, so include the standard Homebrew paths.
+    PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    // Local App Server telemetry is intentionally enabled for the login service.
+    // The service binds only to loopback; SSH session telemetry remains unsupported.
+    PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY: "true"
   };
 
   return `<?xml version="1.0" encoding="UTF-8"?>

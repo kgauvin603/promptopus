@@ -126,6 +126,7 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
       const nodePty = (await import("node-pty")) as unknown as NodePtyModule;
       const tmuxExecutable = resolveTmuxExecutable(this.options.localPathExtra);
       if (!tmuxExecutable) throw new Error("tmux is required on this Mac for local project sessions. Install it with: brew install tmux");
+      const resolvedCodex = resolveCodexCommand(this.options.host.codexCommand, this.options.localPathExtra);
       const launchOptions: Parameters<typeof buildLocalTmuxCodexArgs>[0] = {
         cwd: this.options.cwd,
         tmuxName: this.options.tmuxName,
@@ -140,6 +141,7 @@ export class LocalTmuxCodexProcess implements TerminalProcess {
           const telemetry = await startLocalAppServerTelemetry({
             sessionId: this.options.telemetry.sessionId,
             cwd: normalizeLocalPath(this.options.cwd),
+            ...(resolvedCodex ? { codexExecutable: resolvedCodex.executable } : {}),
             onEvent: (event) => this.emitStructuredEvent(event),
             onState: (state, reason) => this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/state", summary: "Telemetry state", details: { state, reason } })
           });

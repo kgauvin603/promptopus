@@ -13,6 +13,7 @@ import {
   buildSshTmuxCodexArgs,
   buildSshTmuxSendKeysArgs,
   buildSshTmuxKillSessionArgs,
+  remoteTelemetryPort,
   resolveSshExecutable,
   sshDisplayTarget
 } from "../src/sessions/adapters/SshTmuxCodexAdapter.js";
@@ -310,6 +311,34 @@ test("ssh args use allowlisted alias and preserve host key checking", () => {
   assert.notEqual(args.includes("StrictHostKeyChecking=no"), true);
   assert.match(args.at(-1) ?? "", /^tmux new-session -A -s /);
   assert.equal((args.at(-1) ?? "").includes("resume-123"), true);
+});
+
+test("SSH telemetry uses a loopback-only reverse forward and launches Codex with --remote", () => {
+  const host: HostConfig = {
+    id: "devbox",
+    label: "Dev Box",
+    sshAlias: "devbox",
+    defaultCwd: "/home/you/projects/app",
+    allowedCwds: ["/home/you/projects"],
+    codexCommand: "codex",
+    enabled: true,
+    adapter: "ssh-tmux-codex"
+  };
+  const remotePort = remoteTelemetryPort("test-session-123");
+  assert.equal(remoteTelemetryPort("test-session-123"), remotePort);
+  assert.ok(remotePort >= 42_000 && remotePort < 52_000);
+  const args = buildSshTmuxCodexArgs({
+    host,
+    cwd: host.defaultCwd,
+    tmuxName: "codex-mux-devbox-test",
+    sshBatchMode: true,
+    mode: "create-or-attach",
+    remoteTelemetry: { remotePort, localProxyPort: 43101 }
+  });
+  assert.equal(args.includes("ExitOnForwardFailure=yes"), true);
+  assert.equal(args.includes(`127.0.0.1:${remotePort}:127.0.0.1:43101`), true);
+  assert.equal((args.at(-1) ?? "").includes("--remote"), true);
+  assert.equal((args.at(-1) ?? "").includes(`ws://127.0.0.1:${remotePort}`), true);
 });
 
 test("structured ssh args use server-resolved identity key argv", () => {

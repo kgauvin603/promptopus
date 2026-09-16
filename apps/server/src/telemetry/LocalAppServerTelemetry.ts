@@ -7,6 +7,8 @@ import type { StructuredProcessEvent } from "../sessions/TerminalProcess.js";
 export interface LocalAppServerTelemetryOptions {
   sessionId: string;
   cwd: string;
+  /** Absolute path resolved by the local-session preflight when available. */
+  codexExecutable?: string;
   onEvent(event: StructuredProcessEvent): void;
   onState(state: "connecting" | "connected" | "disconnected", reason?: string): void;
 }
@@ -32,7 +34,11 @@ export async function startLocalAppServerTelemetry(options: LocalAppServerTeleme
   const proxyPort = await allocateLoopbackPort();
   const appServerEndpoint = `ws://127.0.0.1:${appServerPort}`;
   const endpoint = `ws://127.0.0.1:${proxyPort}`;
-  const appServer = spawn("codex", ["app-server", "--listen", appServerEndpoint], { stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
+  const appServer = spawn(options.codexExecutable ?? "codex", ["app-server", "--listen", appServerEndpoint], { stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
+  // Attach this immediately: a missing executable otherwise emits an unhandled
+  // child-process error before the readiness check can turn it into telemetry's
+  // safe fallback behavior.
+  appServer.once("error", () => options.onState("disconnected", "Codex App Server could not start."));
   try {
     await waitForReady(appServerPort, appServer);
     const proxy = new TelemetryProxy(appServerEndpoint, options);
@@ -47,7 +53,6 @@ export async function startLocalAppServerTelemetry(options: LocalAppServerTeleme
     };
     running.set(options.sessionId, entry);
     appServer.once("exit", () => options.onState("disconnected", "Codex App Server exited."));
-    appServer.once("error", () => options.onState("disconnected", "Codex App Server could not start."));
     return entry;
   } catch (error) {
     appServer.kill();

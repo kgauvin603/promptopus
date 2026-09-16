@@ -969,14 +969,14 @@ export class SessionManager {
     });
     process.onStructuredEvent?.((event) => {
       if (event.method === "promptopus/telemetry/state") {
-        const details = event.details && typeof event.details === "object" ? event.details as { state?: unknown; reason?: unknown } : {};
+        const details = event.details && typeof event.details === "object" ? event.details as { state?: unknown; reason?: unknown; transport?: unknown } : {};
         const state = details.state;
         if (state === "connecting" || state === "connected" || state === "disconnected") {
           managed.summary = {
             ...managed.summary,
             telemetry: {
               state,
-              transport: "local",
+              transport: details.transport === "ssh" ? "ssh" : "local",
               lastEventAt: new Date().toISOString(),
               ...(typeof details.reason === "string" ? { failureReason: details.reason } : {})
             }
@@ -990,7 +990,7 @@ export class SessionManager {
         const threadId = telemetryThreadId(event.details);
         if (!threadId) return;
         this.usageTelemetry.mapSessionToThread(sessionId, threadId);
-        managed.summary = { ...managed.summary, telemetry: { state: "connected", threadId, transport: "local", lastEventAt: new Date().toISOString() } };
+        managed.summary = { ...managed.summary, telemetry: { state: "connected", threadId, transport: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", lastEventAt: new Date().toISOString() } };
         this.persist(managed.summary);
         this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
         this.broadcast(sessionId, { type: "usageMetricsUpdated", usageMetrics: this.usageMetrics() });
@@ -1186,6 +1186,7 @@ export class SessionManager {
           rows: input.size.rows,
           sshBatchMode: input.sshBatchMode,
           mode: input.mode,
+          ...(this.options.localAppServerTelemetry && input.mode === "create-or-attach" ? { telemetry: { sessionId: input.sessionId } } : {}),
           ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui }),
           ...(resume === undefined ? {} : { resume })
         });
