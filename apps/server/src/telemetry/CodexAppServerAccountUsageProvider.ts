@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { resolveLocalExecutable } from "../config/localCommands.js";
 import type { AccountUsageProvider } from "./codexUsageTelemetry.js";
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -11,7 +12,12 @@ const REQUEST_TIMEOUT_MS = 15_000;
 export class CodexAppServerAccountUsageProvider implements AccountUsageProvider {
   async readAccountUsage(): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      const child = spawn("codex", ["app-server", "--stdio"], {
+      const codexExecutable = resolveLocalExecutable("codex");
+      if (!codexExecutable) {
+        reject(new Error("Codex App Server is not available."));
+        return;
+      }
+      const child = spawn(codexExecutable, ["app-server", "--stdio"], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true
       });
@@ -33,10 +39,17 @@ export class CodexAppServerAccountUsageProvider implements AccountUsageProvider 
           finish(new Error("Codex App Server is not available."));
           return;
         }
-        child.stdin.write(`${JSON.stringify(message)}\n`);
+        try {
+          child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
+            if (error) finish(new Error("Codex App Server is not available."));
+          });
+        } catch {
+          finish(new Error("Codex App Server is not available."));
+        }
       };
 
       child.once("error", () => finish(new Error("Codex App Server is not available.")));
+      child.stdin.on("error", () => finish(new Error("Codex App Server is not available.")));
       child.once("exit", (code) => {
         if (!settled) finish(new Error(`Codex App Server exited before account usage was read (${code ?? "unknown"}).`));
       });
