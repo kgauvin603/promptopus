@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseCodexCommand } from "../utils/safeNames.js";
+import { parseAgentCommand, type SupportedCli } from "../utils/safeNames.js";
 
 export interface LocalCommandResolution {
   executable: string;
@@ -44,10 +44,10 @@ export function resolveTmuxExecutable(extraPath = ""): string | null {
   return resolveLocalExecutable("tmux", extraPath);
 }
 
-export function resolveCodexCommand(codexCommand: string, extraPath = ""): LocalCommandResolution | null {
-  const argv = parseCodexCommand(codexCommand);
+export function resolveAgentCommand(command: string, cli: SupportedCli, extraPath = ""): LocalCommandResolution | null {
+  const argv = parseAgentCommand(command, cli);
   const executable = argv[0];
-  if (!executable) throw new Error("codexCommand executable is required");
+  if (!executable) throw new Error(`${cli} command executable is required`);
   const resolved = resolveLocalExecutable(executable, extraPath);
   if (!resolved) return null;
   return {
@@ -56,6 +56,14 @@ export function resolveCodexCommand(codexCommand: string, extraPath = ""): Local
     pathEnv: localPathEnv(extraPath),
     searchPaths: localSearchPaths(extraPath)
   };
+}
+
+export function resolveCodexCommand(codexCommand: string, extraPath = ""): LocalCommandResolution | null {
+  return resolveAgentCommand(codexCommand, "codex", extraPath);
+}
+
+export function resolveClaudeCommand(claudeCommand: string, extraPath = ""): LocalCommandResolution | null {
+  return resolveAgentCommand(claudeCommand, "claude", extraPath);
 }
 
 export function localCommandEnv(extraPath = ""): NodeJS.ProcessEnv {

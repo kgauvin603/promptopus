@@ -1,4 +1,6 @@
 import { nanoid } from "nanoid";
+import { randomUUID } from "node:crypto";
+import { spawn as spawnProcess, spawnSync } from "node:child_process";
 import type { CodexContextStatus, CodexResumeMemory, HostDiagnosticResult, PromptThresholdConfiguration, ResumeStrategy, SavedSpecificationSummary, ServerToClientMessage, SessionSummary, TerminalLayoutConfiguration, TerminalSize, UsageMetricsSnapshot } from "@promptopus/shared/protocol";
 import { isTerminalSize, PROTOCOL_VERSION } from "@promptopus/shared/protocol";
 import type { AuditLog } from "../db/auditLog.js";
@@ -12,10 +14,12 @@ import type { CodexTuiLaunchConfig } from "./codexTuiConfig.js";
 import type { TerminalProcess } from "./TerminalProcess.js";
 import { SpecificationFileService } from "./SpecificationFileService.js";
 import { CodexUsageTelemetry, type AccountUsageProvider } from "../telemetry/codexUsageTelemetry.js";
-import { stopLocalAppServerTelemetry } from "../telemetry/LocalAppServerTelemetry.js";
+import { stopLocalAppServerTelemetry, stopRecoveredAppServer } from "../telemetry/LocalAppServerTelemetry.js";
+import { SessionTrace } from "../telemetry/SessionTrace.js";
+import { startClaudeHistoryTelemetry } from "../telemetry/ClaudeHistoryTelemetry.js";
 import { MockTerminalProcess } from "./adapters/MockTerminalAdapter.js";
-import { LocalTmuxCodexProcess } from "./adapters/LocalTmuxCodexAdapter.js";
-import { SshTmuxCodexProcess, type CodexResumeLaunch, type SshTmuxStartMode } from "./adapters/SshTmuxCodexAdapter.js";
+import { LocalTmuxCodexProcess, buildLocalTmuxKillArgs } from "./adapters/LocalTmuxCodexAdapter.js";
+import { SshTmuxCodexProcess, buildSshBaseArgs, buildSshTargetArgs, buildSshTmuxKillSessionArgs, resolveSshExecutable, type CodexResumeLaunch, type SshTmuxStartMode } from "./adapters/SshTmuxCodexAdapter.js";
 import {
   appendRollingOutputBuffer,
   codexResumeLastMemoryMetadata,
@@ -50,6 +54,7 @@ interface ManagedSession {
   deleteAfterSaveRequestId: string | undefined;
   resumeMemory: CodexResumeMemory | undefined;
   lastSize: TerminalSize | undefined;
+  claudeHistoryStop?: () => void;
 }
 
 interface CreateSessionInput {
@@ -105,6 +110,9 @@ export interface SessionManagerOptions {
     accountUsageProvider?: AccountUsageProvider;
   };
   localAppServerTelemetry?: boolean;
+  turnCountEnabled?: boolean;
+  tokenCountEnabled?: boolean;
+  trace?: SessionTrace;
   processFactory?: TerminalProcessFactory;
 }
 
@@ -119,6 +127,7 @@ export interface TerminalProcessFactoryInput {
   mode: SshTmuxStartMode;
   resumeStrategy?: Extract<ResumeStrategy, "session-id" | "last-in-cwd">;
   resumeArg?: string;
+  claudeSessionId?: string;
 }
 
 export type TerminalProcessFactory = (input: TerminalProcessFactoryInput) => TerminalProcess;
@@ -230,6 +239,8 @@ export class SessionManager {
     this.usageTelemetry = new CodexUsageTelemetry({
       enabled: options.usageMetrics?.enabled ?? false,
       accountUsageRefreshMinutes: options.usageMetrics?.accountUsageRefreshMinutes ?? 10,
+      ...(options.turnCountEnabled === undefined ? {} : { turnCountEnabled: options.turnCountEnabled }),
+      ...(options.tokenCountEnabled === undefined ? {} : { tokenCountEnabled: options.tokenCountEnabled }),
       ...(options.usageMetrics?.accountUsageProvider === undefined ? {} : { accountUsageProvider: options.usageMetrics.accountUsageProvider })
     });
     this.restoreStaleSessions();
@@ -262,7 +273,7 @@ export class SessionManager {
 
   async preflightCreate(input: PreflightSessionInput): Promise<HostDiagnosticResult | null> {
     const host = this.options.hostRegistry.getEnabled(input.hostId);
-    if (host.adapter !== "ssh-tmux-codex" && host.adapter !== "local-tmux-codex") return null;
+    if (!isTmuxAgentAdapter(host.adapter)) return null;
 
     const result = await runHostDiagnostics({
       hostRegistry: this.options.hostRegistry,
@@ -301,7 +312,7 @@ export class SessionManager {
     }
 
     const host = this.options.hostRegistry.getEnabled(input.hostId);
-    if (host.adapter === "local-tmux-codex" && !this.options.processFactory && !resolveTmuxExecutable(this.options.localPathExtra ?? "")) {
+    if (isLocalTmuxAgentAdapter(host.adapter) && !this.options.processFactory && !resolveTmuxExecutable(this.options.localPathExtra ?? "")) {
       throw new Error("Local tmux is not installed or not on PATH. Run brew install tmux, then restart codex-mux.");
     }
     if (this.activeSessionCount(host.id) >= this.options.maxSessionsPerHost) {
@@ -315,10 +326,13 @@ export class SessionManager {
     const displayName = explicitSessionName ?? `${host.label} ${new Date().toLocaleTimeString()}`;
     const tmuxPrefix = sanitizeTmuxName(host.tmuxPrefix ?? "codex-mux");
     const tmuxName = sanitizeTmuxName(`${tmuxPrefix}-${host.id}-${sanitizeId(displayName)}-${id}`);
-    const resumeMemory = input.resumeMode !== "fresh" && explicitSessionName && isCodexTmuxAdapter(host.adapter)
+    const resumeMemory = input.resumeMode !== "fresh" && explicitSessionName && isTmuxAgentAdapter(host.adapter)
       ? this.options.sessionStore?.getAvailableResumeMemory(host.id, cwd, explicitSessionName) ?? null
       : null;
     const resumeLaunch = this.resumeLaunchFromMemory(resumeMemory);
+    const claudeSessionId = isClaudeTmuxAdapter(host.adapter)
+      ? (resumeLaunch?.strategy === "session-id" ? resumeLaunch.resumeArg : randomUUID())
+      : undefined;
 
     const summary: SessionSummary = {
       id,
@@ -331,6 +345,8 @@ export class SessionManager {
       status: "connecting",
       createdAt: now,
       updatedAt: now,
+      ...(isCodexTmuxAdapter(host.adapter) ? { telemetry: { state: this.options.localAppServerTelemetry ? "connecting" as const : "unavailable" as const, traceEnabled: Boolean(this.options.trace) } } : {}),
+      ...(claudeSessionId ? { telemetry: { state: "connecting" as const, threadId: claudeSessionId, transport: host.adapter === "ssh-tmux-claude" ? "ssh" as const : "local" as const, traceEnabled: Boolean(this.options.trace) } } : {}),
       isNamed: explicitSessionName !== null,
       startedWithResume: resumeLaunch !== undefined,
       resumeStatus: resumeMemory ? "available" : "none",
@@ -349,7 +365,8 @@ export class SessionManager {
       ...(resumeLaunch === undefined ? {} : {
         resumeStrategy: resumeLaunch.strategy,
         ...(resumeLaunch.strategy === "session-id" ? { resumeArg: resumeLaunch.resumeArg } : {})
-      })
+      }),
+      ...(claudeSessionId ? { claudeSessionId } : {})
     });
 
     const managed: ManagedSession = {
@@ -367,6 +384,7 @@ export class SessionManager {
     };
     this.sessions.set(id, managed);
     this.bindProcess(managed);
+    this.startClaudeHistoryTelemetry(managed);
     this.persist(managed.summary);
 
     const startedEventType = resumeLaunch === undefined ? "session.started_fresh" : "session.started_with_resume";
@@ -409,7 +427,7 @@ export class SessionManager {
     if (!managed.process) {
       const host = this.options.hostRegistry.getEnabled(managed.summary.hostId);
       const cwd = this.options.hostRegistry.assertAllowedCwd(host, managed.summary.cwd);
-      if (!isCodexTmuxAdapter(host.adapter)) {
+      if (!isTmuxAgentAdapter(host.adapter)) {
         throw new Error(`Session cannot be reattached for adapter: ${host.adapter}`);
       }
 
@@ -423,10 +441,12 @@ export class SessionManager {
         tmuxName: managed.summary.tmuxName,
         size,
         sshBatchMode: this.options.sshBatchMode,
-        mode: "attach-existing"
+        mode: "attach-existing",
+        ...(isClaudeTmuxAdapter(host.adapter) && managed.summary.telemetry?.threadId ? { claudeSessionId: managed.summary.telemetry.threadId } : {})
       });
       managed.lastSize = cloneTerminalSize(size);
       this.bindProcess(managed);
+      this.startClaudeHistoryTelemetry(managed);
     }
     this.resizeProcessIfChanged(managed, size);
     managed.summary = {
@@ -590,7 +610,9 @@ export class SessionManager {
     managed.saveCloseRequestIds.clear();
     managed.promptSendSequence = undefined;
     managed.deleteAfterSaveRequestId = undefined;
+    this.stopClaudeHistoryTelemetry(managed);
     managed.process.kill();
+    stopLocalAppServerTelemetry(sessionId);
     managed.summary = { ...managed.summary, status: "exited", updatedAt: new Date().toISOString() };
     this.persist(managed.summary);
     this.options.auditLog.write({
@@ -650,7 +672,7 @@ export class SessionManager {
     const requested: string[] = [];
     const skipped: Array<{ sessionId: string; reason: string }> = [];
     for (const [sessionId, managed] of this.sessions) {
-      if (!isCodexTmuxAdapter(managed.summary.adapter)) {
+      if (!isTmuxAgentAdapter(managed.summary.adapter)) {
         skipped.push({ sessionId, reason: "not-codex-tmux" });
         continue;
       }
@@ -688,7 +710,9 @@ export class SessionManager {
     managed.promptSendSequence = undefined;
     managed.deleteAfterSaveRequestId = undefined;
     managed.clients.clear();
-    managed.process?.dispose();
+    this.stopClaudeHistoryTelemetry(managed);
+    if (!managed.process && managed.summary.status === "stale") this.cleanupStaleManagedSession(managed.summary);
+    managed.process?.kill();
     stopLocalAppServerTelemetry(sessionId);
     managed.process = null;
     managed.summary = { ...managed.summary, status: "deleted", updatedAt: new Date().toISOString() };
@@ -705,6 +729,22 @@ export class SessionManager {
       metadata: { tmuxName: managed.summary.tmuxName, mode }
     });
     return { deleted: true };
+  }
+
+  private cleanupStaleManagedSession(summary: SessionSummary): void {
+    if (summary.adapter === "local-tmux-codex" || summary.adapter === "local-tmux-claude") {
+      const tmux = resolveTmuxExecutable(this.options.localPathExtra ?? "");
+      if (!tmux) throw new Error("Cannot delete a stale local session while tmux is unavailable.");
+      spawnSync(tmux, buildLocalTmuxKillArgs(summary.tmuxName), { timeout: 5000, stdio: "ignore" });
+      if (summary.adapter === "local-tmux-codex" && summary.telemetry?.endpoint) stopRecoveredAppServer(summary.telemetry.appServerPid, summary.telemetry.endpoint);
+      return;
+    }
+    if (summary.adapter === "ssh-tmux-codex" || summary.adapter === "ssh-tmux-claude") {
+      const host = this.options.hostRegistry.getEnabled(summary.hostId);
+      const args = buildSshTmuxKillSessionArgs({ host, tmuxName: summary.tmuxName, sshBatchMode: this.options.sshBatchMode, ...(summary.adapter === "ssh-tmux-codex" ? { killAppServer: true } : {}) });
+      const result = spawnSync(resolveSshExecutable(), args, { timeout: 15_000, stdio: "ignore" });
+      if (result.error || result.status === 255 || result.status === null) throw new Error("Could not clean up the stale remote session; reconnect to the host and retry deletion.");
+    }
   }
 
   clearFailedSessions(actor: string): string[] {
@@ -833,7 +873,7 @@ export class SessionManager {
       process.dispose();
       if (managed.summary.status === "exited") continue;
 
-      const status = isCodexTmuxAdapter(managed.summary.adapter) ? "detached" : "exited";
+      const status = isTmuxAgentAdapter(managed.summary.adapter) ? "detached" : "exited";
       managed.summary = { ...managed.summary, status, updatedAt: new Date().toISOString() };
       this.persist(managed.summary);
       this.options.auditLog.write({
@@ -906,7 +946,7 @@ export class SessionManager {
       try {
         const host = this.options.hostRegistry.getEnabled(row.hostId);
         const cwd = this.options.hostRegistry.assertAllowedCwd(host, row.cwd);
-        if (!isCodexTmuxAdapter(host.adapter)) continue;
+        if (!isTmuxAgentAdapter(host.adapter)) continue;
 
         const now = new Date().toISOString();
         const summary: SessionSummary = {
@@ -922,7 +962,8 @@ export class SessionManager {
           updatedAt: now,
           exitCode: row.exitCode,
           exitSignal: row.exitSignal,
-          errorMessage: row.adapter === "local-tmux-codex"
+          ...(isCodexTmuxAdapter(host.adapter) && row.telemetry ? { telemetry: { ...row.telemetry, state: "disconnected" as const } } : {}),
+          errorMessage: isLocalTmuxAgentAdapter(row.adapter)
             ? "Local tmux process state is unknown after backend restart. Attach to reconnect to the known tmux session."
             : "Local SSH process state is unknown after backend restart. Attach to reconnect to the known tmux session."
         };
@@ -939,6 +980,7 @@ export class SessionManager {
           resumeMemory: undefined,
           lastSize: undefined
         });
+        if (isCodexTmuxAdapter(host.adapter) && row.telemetry?.threadId) this.usageTelemetry.mapSessionToThread(row.id, row.telemetry.threadId, row.telemetry);
         this.persist(summary);
       } catch (error) {
         this.options.auditLog.write({
@@ -968,6 +1010,32 @@ export class SessionManager {
       this.handleProcessExit(managed, process, exit);
     });
     process.onStructuredEvent?.((event) => {
+      const params = event.details && typeof event.details === "object" ? (event.details as { params?: unknown }).params : undefined;
+      const payload = params && typeof params === "object" ? params as Record<string, unknown> : {};
+      const usage = payload.tokenUsage && typeof payload.tokenUsage === "object" ? payload.tokenUsage as Record<string, unknown> : {};
+      const last = usage.last && typeof usage.last === "object" ? usage.last as Record<string, unknown> : {};
+      const total = usage.total && typeof usage.total === "object" ? usage.total as Record<string, unknown> : {};
+      const turn = payload.turn && typeof payload.turn === "object" ? payload.turn as Record<string, unknown> : {};
+      if (event.method === "promptopus/telemetry/endpoint") {
+        const details = event.details && typeof event.details === "object" ? event.details as { endpoint?: unknown; proxyEndpoint?: unknown; codexVersion?: unknown; appServerPid?: unknown } : {};
+        if (typeof details.endpoint === "string" && typeof details.proxyEndpoint === "string") {
+          managed.summary = { ...managed.summary, telemetry: { ...managed.summary.telemetry, state: managed.summary.telemetry?.state ?? "connecting", traceEnabled: Boolean(this.options.trace), endpoint: details.endpoint, proxyEndpoint: details.proxyEndpoint, ...(typeof details.codexVersion === "string" ? { codexVersion: details.codexVersion } : {}), ...(typeof details.appServerPid === "number" ? { appServerPid: details.appServerPid } : {}) } };
+          this.persist(managed.summary);
+          this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+          this.options.trace?.write({ sessionId, adapter: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", method: event.method, state: "endpoint-ready", accepted: true });
+        }
+        return;
+      }
+      if (event.method === "promptopus/telemetry/tunnel") {
+        const details = event.details && typeof event.details === "object" ? event.details as { state?: unknown } : {};
+        if (details.state === "connected" || details.state === "disconnected") {
+          managed.summary = { ...managed.summary, telemetry: { ...managed.summary.telemetry, state: managed.summary.telemetry?.state ?? "connecting", tunnelState: details.state } };
+          this.persist(managed.summary);
+          this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+          this.options.trace?.write({ sessionId, adapter: "ssh", method: event.method, state: details.state, accepted: true });
+        }
+        return;
+      }
       if (event.method === "promptopus/telemetry/state") {
         const details = event.details && typeof event.details === "object" ? event.details as { state?: unknown; reason?: unknown; transport?: unknown } : {};
         const state = details.state;
@@ -975,7 +1043,8 @@ export class SessionManager {
           managed.summary = {
             ...managed.summary,
             telemetry: {
-              state,
+              ...managed.summary.telemetry,
+              state: state === "disconnected" && !managed.summary.telemetry?.threadId ? "unavailable" : state,
               transport: details.transport === "ssh" ? "ssh" : "local",
               lastEventAt: new Date().toISOString(),
               ...(typeof details.reason === "string" ? { failureReason: details.reason } : {})
@@ -983,21 +1052,37 @@ export class SessionManager {
           };
           this.persist(managed.summary);
           this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+          this.options.trace?.write({ sessionId, adapter: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", method: event.method, state, ...(typeof details.reason === "string" ? { error: details.reason } : {}) });
         }
         return;
       }
       if (event.method === "promptopus/telemetry/mapped") {
         const threadId = telemetryThreadId(event.details);
         if (!threadId) return;
-        this.usageTelemetry.mapSessionToThread(sessionId, threadId);
-        managed.summary = { ...managed.summary, telemetry: { state: "connected", threadId, transport: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", lastEventAt: new Date().toISOString() } };
+        this.usageTelemetry.mapSessionToThread(sessionId, threadId, managed.summary.telemetry?.threadId === threadId ? managed.summary.telemetry : undefined);
+        managed.summary = { ...managed.summary, telemetry: { ...managed.summary.telemetry, state: "connected", threadId, transport: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", lastEventAt: new Date().toISOString() } };
         this.persist(managed.summary);
+        this.options.trace?.write({ sessionId, adapter: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", method: event.method, threadId, state: "connected", accepted: true });
         this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
         this.broadcast(sessionId, { type: "usageMetricsUpdated", usageMetrics: this.usageMetrics() });
         return;
       }
+      if (event.method === "promptopus/collector/initialized") {
+        managed.summary = { ...managed.summary, telemetry: { ...managed.summary.telemetry, state: managed.summary.telemetry?.state ?? "connecting", collectorInitialized: true } };
+        this.persist(managed.summary);
+        this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+        this.options.trace?.write({ sessionId, adapter: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", method: event.method, state: "initialized", accepted: true });
+        return;
+      }
       const changed = this.usageTelemetry.handleStructuredEvent(sessionId, event);
-      if (changed) this.broadcast(sessionId, { type: "usageMetricsUpdated", usageMetrics: this.usageMetrics() });
+      this.options.trace?.write({ sessionId, adapter: managed.summary.adapter === "ssh-tmux-codex" ? "ssh" : "local", method: event.method, ...(typeof payload.threadId === "string" ? { threadId: payload.threadId } : {}), ...(typeof turn.id === "string" ? { turnId: turn.id } : {}), ...(typeof turn.status === "string" ? { turnStatus: turn.status } : {}), ...(typeof (payload.item as { type?: unknown } | undefined)?.type === "string" ? { itemType: (payload.item as { type: string }).type } : {}), ...(typeof last.totalTokens === "number" ? { activeContextTokens: last.totalTokens } : {}), ...(typeof usage.modelContextWindow === "number" ? { modelContextWindow: usage.modelContextWindow } : {}), ...(typeof total.totalTokens === "number" ? { cumulativeTokens: total.totalTokens } : {}), accepted: changed, ...(!changed ? { rejectionReason: "unmapped_or_filtered" } : {}) });
+      if (changed) {
+        const state = this.usageTelemetry.sessionState(sessionId);
+        managed.summary = { ...managed.summary, telemetry: { ...managed.summary.telemetry, state: managed.summary.telemetry?.state ?? "connected", ...state, ...(event.method === "thread/tokenUsage/updated" ? { lastTokenEventAt: new Date().toISOString() } : {}), ...(event.method === "turn/completed" ? { lastCompletedTurnEventAt: new Date().toISOString() } : {}) } };
+        this.persist(managed.summary);
+        this.broadcast(sessionId, { type: "usageMetricsUpdated", usageMetrics: this.usageMetrics() });
+        this.broadcast(sessionId, { type: "sessionUpdated", session: { ...managed.summary } });
+      }
     });
   }
 
@@ -1034,27 +1119,30 @@ export class SessionManager {
 
   private async runSaveCloseSequence(managed: ManagedSession, actor: string): Promise<void> {
     const deadline = Date.now() + this.saveCloseTimeoutMs;
-    await this.sendCodexExitCommand(managed, "/quit");
-    await this.waitForSaveCloseCompletion(managed, this.firstExitWaitMs());
-    if (!this.isStillSaving(managed)) return;
-
+    if (isCodexTmuxAdapter(managed.summary.adapter)) {
+      await this.sendCodexExitCommand(managed, "/quit");
+      await this.waitForSaveCloseCompletion(managed, this.firstExitWaitMs());
+      if (!this.isStillSaving(managed)) return;
+    }
     await this.sendCodexExitCommand(managed, "/exit");
     await this.waitForSaveCloseCompletion(managed, Math.max(0, deadline - Date.now()));
     if (!this.isStillSaving(managed)) return;
 
-    const reason = "Codex did not exit after /quit or /exit.";
+    const reason = isCodexTmuxAdapter(managed.summary.adapter) ? "Codex did not exit after /quit or /exit." : "Claude Code did not exit after /exit.";
     const memory = this.persistNotCapturedResume(managed, reason);
     managed.summary = {
       ...managed.summary,
       status: "connected",
       resumeStatus: "not-captured",
-      errorMessage: "Codex did not exit after /quit or /exit. You can attach and exit manually, or force kill.",
+      errorMessage: isCodexTmuxAdapter(managed.summary.adapter)
+        ? "Codex did not exit after /quit or /exit. You can attach and exit manually, or force kill."
+        : "Claude Code did not exit after /exit. You can attach and exit manually, or force kill.",
       updatedAt: new Date().toISOString()
     };
     this.persist(managed.summary);
     this.broadcast(managed.summary.id, { type: "sessionUpdated", session: { ...managed.summary } });
     if (memory) this.broadcast(managed.summary.id, { type: "resumeMemoryUpdated", memory: safeResumeMemoryForClient(memory) });
-    this.finishSaveCloseRequests(managed, false, "Codex did not exit after /quit or /exit.", memory);
+    this.finishSaveCloseRequests(managed, false, reason, memory);
     managed.deleteAfterSaveRequestId = undefined;
     void actor;
   }
@@ -1095,6 +1183,7 @@ export class SessionManager {
   private handleProcessExit(managed: ManagedSession, process: TerminalProcess, exit: { exitCode: number | null; signal: string | null }): void {
     if (managed.process !== process) return;
     managed.process = null;
+    this.stopClaudeHistoryTelemetry(managed);
     managed.promptSendSequence = undefined;
     const status = exit.exitCode === 0 ? "exited" : "error";
     const memory = this.captureResumeOnExit(managed, exit.exitCode);
@@ -1119,8 +1208,8 @@ export class SessionManager {
     this.broadcast(managed.summary.id, { type: "sessionUpdated", session: { ...managed.summary } });
     if (memory) this.broadcast(managed.summary.id, { type: "resumeMemoryUpdated", memory: safeResumeMemoryForClient(memory) });
 
-    const saveSucceeded = memory?.status === "available";
-    this.finishSaveCloseRequests(managed, saveSucceeded, saveCloseResultMessage(memory), memory);
+    const saveSucceeded = memory?.status === "available" || (isClaudeTmuxAdapter(managed.summary.adapter) && exit.exitCode === 0);
+    this.finishSaveCloseRequests(managed, saveSucceeded, memory ? saveCloseResultMessage(memory) : saveSucceeded ? "Claude Code session closed." : "Claude Code did not exit cleanly.", memory);
     const deleteAfterSaveRequestId = managed.deleteAfterSaveRequestId;
     managed.deleteAfterSaveRequestId = undefined;
     if (deleteAfterSaveRequestId && saveSucceeded) {
@@ -1157,14 +1246,14 @@ export class SessionManager {
   private createProcess(input: TerminalProcessFactoryInput): TerminalProcess {
     if (this.options.processFactory) return this.options.processFactory(input);
     if (input.host.adapter === "mock") return new MockTerminalProcess(input.name, input.cwd);
-    if (input.host.adapter === "ssh-tmux-codex" || input.host.adapter === "local-tmux-codex") {
+    if (isTmuxAgentAdapter(input.host.adapter)) {
       if (input.resumeStrategy === "session-id" && !input.resumeArg) throw new Error("resumeArg is required for session-id resume");
       const resume = input.resumeStrategy === "session-id"
         ? { strategy: "session-id" as const, resumeArg: input.resumeArg as string }
         : input.resumeStrategy === "last-in-cwd"
           ? { strategy: "last-in-cwd" as const }
           : undefined;
-      if (input.host.adapter === "local-tmux-codex") {
+      if (input.host.adapter === "local-tmux-codex" || input.host.adapter === "local-tmux-claude") {
         return new LocalTmuxCodexProcess({
           host: input.host,
           cwd: input.cwd,
@@ -1172,10 +1261,11 @@ export class SessionManager {
           cols: input.size.cols,
           rows: input.size.rows,
           mode: input.mode,
-          ...(this.options.localAppServerTelemetry && input.mode === "create-or-attach" ? { telemetry: { sessionId: input.sessionId } } : {}),
+          ...(input.host.adapter === "local-tmux-codex" && this.options.localAppServerTelemetry ? { telemetry: { sessionId: input.sessionId, ...(input.mode === "attach-existing" ? { previous: this.sessions.get(input.sessionId)?.summary.telemetry } : {}) } } : {}),
           ...(resume === undefined ? {} : { resume }),
+          ...(input.claudeSessionId ? { claudeSessionId: input.claudeSessionId } : {}),
           localPathExtra: this.options.localPathExtra ?? "",
-          ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui })
+          ...(input.host.adapter === "local-tmux-codex" && this.options.codexTui !== undefined ? { codexTui: this.options.codexTui } : {})
         });
       }
       return new SshTmuxCodexProcess({
@@ -1186,12 +1276,77 @@ export class SessionManager {
           rows: input.size.rows,
           sshBatchMode: input.sshBatchMode,
           mode: input.mode,
-          ...(this.options.localAppServerTelemetry && input.mode === "create-or-attach" ? { telemetry: { sessionId: input.sessionId } } : {}),
-          ...(this.options.codexTui === undefined ? {} : { codexTui: this.options.codexTui }),
-          ...(resume === undefined ? {} : { resume })
+          ...(input.host.adapter === "ssh-tmux-codex" && this.options.localAppServerTelemetry ? { telemetry: { sessionId: input.sessionId, ...(input.mode === "attach-existing" ? { previous: this.sessions.get(input.sessionId)?.summary.telemetry } : {}) } } : {}),
+          ...(input.host.adapter === "ssh-tmux-codex" && this.options.codexTui !== undefined ? { codexTui: this.options.codexTui } : {}),
+          ...(resume === undefined ? {} : { resume }),
+          ...(input.claudeSessionId ? { claudeSessionId: input.claudeSessionId } : {})
         });
     }
     throw new Error(`Unsupported terminal adapter: ${input.host.adapter}`);
+  }
+
+  private startClaudeHistoryTelemetry(managed: ManagedSession): void {
+    if (!isClaudeTmuxAdapter(managed.summary.adapter)) return;
+    managed.claudeHistoryStop?.();
+    const claudeSessionId = managed.summary.telemetry?.threadId;
+    if (!claudeSessionId) return;
+    let host: HostConfig;
+    try { host = this.options.hostRegistry.getEnabled(managed.summary.hostId); } catch { return; }
+    const read = host.adapter === "ssh-tmux-claude"
+      ? () => readRemoteClaudeHistory(host, this.options.sshBatchMode, managed.summary.cwd, claudeSessionId)
+      : undefined;
+    managed.claudeHistoryStop = startClaudeHistoryTelemetry({
+      claudeSessionId,
+      cwd: managed.summary.cwd,
+      ...(read ? { read } : {}),
+      onState: (state, reason) => {
+        if (this.sessions.get(managed.summary.id) !== managed) return;
+        managed.summary = {
+          ...managed.summary,
+          telemetry: {
+            ...managed.summary.telemetry,
+            threadId: claudeSessionId,
+            state,
+            transport: host.adapter === "ssh-tmux-claude" ? "ssh" : "local",
+            lastEventAt: new Date().toISOString(),
+            ...(reason ? { failureReason: reason } : {})
+          }
+        };
+        this.persist(managed.summary);
+        this.broadcast(managed.summary.id, { type: "sessionUpdated", session: { ...managed.summary } });
+      },
+      onUpdate: (usage) => {
+        if (this.sessions.get(managed.summary.id) !== managed) return;
+        this.usageTelemetry.recordExternalUsage(managed.summary.id, { threadId: usage.sessionId, ...usage });
+        managed.summary = {
+          ...managed.summary,
+          telemetry: {
+            ...managed.summary.telemetry,
+            state: "connected",
+            threadId: usage.sessionId,
+            transport: host.adapter === "ssh-tmux-claude" ? "ssh" : "local",
+            completedTurns: usage.completedTurns,
+            completedTurnKeys: usage.completedTurnKeys,
+            ...(usage.activeContextTokens === undefined ? {} : { activeContextTokens: usage.activeContextTokens }),
+            ...(usage.cumulativeTokens === undefined ? {} : { cumulativeTokens: usage.cumulativeTokens }),
+            ...(usage.inputTokens === undefined ? {} : { inputTokens: usage.inputTokens }),
+            ...(usage.cachedInputTokens === undefined ? {} : { cachedInputTokens: usage.cachedInputTokens }),
+            ...(usage.outputTokens === undefined ? {} : { outputTokens: usage.outputTokens }),
+            ...(usage.updatedAt === undefined ? {} : { lastTokenEventAt: usage.updatedAt, lastCompletedTurnEventAt: usage.updatedAt }),
+            lastEventAt: new Date().toISOString()
+          }
+        };
+        this.persist(managed.summary);
+        this.options.trace?.write({ sessionId: managed.summary.id, adapter: host.adapter === "ssh-tmux-claude" ? "ssh" : "local", method: "claude/history", threadId: usage.sessionId, ...(usage.cumulativeTokens === undefined ? {} : { cumulativeTokens: usage.cumulativeTokens }), ...(usage.activeContextTokens === undefined ? {} : { activeContextTokens: usage.activeContextTokens }), state: "connected", accepted: true });
+        this.broadcast(managed.summary.id, { type: "sessionUpdated", session: { ...managed.summary } });
+        this.broadcast(managed.summary.id, { type: "usageMetricsUpdated", usageMetrics: this.usageMetrics() });
+      }
+    });
+  }
+
+  private stopClaudeHistoryTelemetry(managed: ManagedSession): void {
+    managed.claudeHistoryStop?.();
+    delete managed.claudeHistoryStop;
   }
 
   private persist(summary: SessionSummary): void {
@@ -1224,8 +1379,38 @@ export class SessionManager {
   }
 
   private captureResumeOnExit(managed: ManagedSession, exitCode: number | null): CodexResumeMemory | null {
-    if (!isCodexTmuxAdapter(managed.summary.adapter)) return null;
+    if (!isTmuxAgentAdapter(managed.summary.adapter)) return null;
     if (!managed.explicitSessionName) return null;
+    if (isClaudeTmuxAdapter(managed.summary.adapter)) {
+      const resumeArg = managed.summary.telemetry?.threadId;
+      if (!resumeArg || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(resumeArg) || exitCode !== 0) {
+        return this.persistNotCapturedResume(managed, "Claude Code exited before its persisted session history could be captured.");
+      }
+      const now = new Date().toISOString();
+      const existing = managed.resumeMemory;
+      const agentCommand = this.hostCodexCommand(managed.summary.hostId);
+      const memory: CodexResumeMemory = {
+        id: resumeMemoryId({ hostId: managed.summary.hostId, cwd: managed.summary.cwd, sessionName: managed.explicitSessionName }),
+        hostId: managed.summary.hostId,
+        cwd: managed.summary.cwd,
+        sessionName: managed.explicitSessionName,
+        strategy: "session-id",
+        resumeArg: resumeArg.toLowerCase(),
+        resumeArgPreview: resumeArg,
+        displayResumeCommand: `claude --resume ${resumeArg.toLowerCase()}`,
+        capturedAt: now,
+        sourceSessionId: managed.summary.id,
+        tmuxName: managed.summary.tmuxName,
+        status: "available",
+        source: "captured",
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        ...(agentCommand === undefined ? {} : { codexCommand: agentCommand })
+      };
+      const saved = this.options.sessionStore?.upsertResumeMemory(memory) ?? memory;
+      managed.resumeMemory = saved;
+      return saved;
+    }
     if (managed.summary.adapter === "local-tmux-codex" && exitCode !== 0) return null;
     const parsed = parseCodexResumeOutput(managed.outputBuffer);
     const now = new Date().toISOString();
@@ -1275,7 +1460,7 @@ export class SessionManager {
   }
 
   private persistNotCapturedResume(managed: ManagedSession, reason: string): CodexResumeMemory | null {
-    if (!isCodexTmuxAdapter(managed.summary.adapter)) return null;
+    if (!isTmuxAgentAdapter(managed.summary.adapter)) return null;
     if (!managed.explicitSessionName) return null;
     const now = new Date().toISOString();
     const existing = this.options.sessionStore?.getResumeMemory(managed.summary.hostId, managed.summary.cwd, managed.explicitSessionName) ?? null;
@@ -1376,10 +1561,10 @@ export class SessionManager {
       process.dispose();
       managed.summary = {
         ...managed.summary,
-        status: isCodexTmuxAdapter(managed.summary.adapter) ? "stale" : "exited",
+        status: isTmuxAgentAdapter(managed.summary.adapter) ? "stale" : "exited",
         updatedAt: new Date().toISOString(),
-        ...(isCodexTmuxAdapter(managed.summary.adapter)
-          ? { errorMessage: managed.summary.adapter === "local-tmux-codex"
+        ...(isTmuxAgentAdapter(managed.summary.adapter)
+          ? { errorMessage: isLocalTmuxAgentAdapter(managed.summary.adapter)
               ? "Local tmux process was disposed after the idle timeout. Attach to reconnect to the known tmux session."
               : "Local SSH process was disposed after the idle timeout. Attach to reconnect to the known tmux session." }
           : {})
@@ -1406,6 +1591,47 @@ export class SessionManager {
 
 function isCodexTmuxAdapter(adapter: SessionSummary["adapter"]): boolean {
   return adapter === "ssh-tmux-codex" || adapter === "local-tmux-codex";
+}
+
+function isTmuxAgentAdapter(adapter: SessionSummary["adapter"]): boolean {
+  return isCodexTmuxAdapter(adapter) || adapter === "ssh-tmux-claude" || adapter === "local-tmux-claude";
+}
+
+function isClaudeTmuxAdapter(adapter: SessionSummary["adapter"]): boolean {
+  return adapter === "ssh-tmux-claude" || adapter === "local-tmux-claude";
+}
+
+function isLocalTmuxAgentAdapter(adapter: SessionSummary["adapter"]): boolean {
+  return adapter === "local-tmux-codex" || adapter === "local-tmux-claude";
+}
+
+function agentLabel(adapter: SessionSummary["adapter"]): string {
+  return adapter === "ssh-tmux-claude" || adapter === "local-tmux-claude" ? "Claude Code" : "Codex";
+}
+
+function readRemoteClaudeHistory(host: HostConfig, sshBatchMode: boolean, cwd: string, sessionId: string): Promise<string | null> {
+  const project = cwd.replaceAll("/", "-");
+  if (!/^[A-Za-z0-9._-]{1,512}$/.test(project) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) return Promise.resolve(null);
+  // This fixed parser intentionally emits no `message.content`, tool inputs, or tool outputs.
+  const parser = "const fs=require('fs');const f=process.argv[1],s=process.argv[2];try{for(const l of fs.readFileSync(f,'utf8').split('\\n')){try{const x=JSON.parse(l),m=x&&x.message,u=m&&m.usage;if(x&&x.type==='assistant'&&x.sessionId===s&&x.uuid&&u)console.log(JSON.stringify({type:'assistant',sessionId:s,uuid:x.uuid,timestamp:x.timestamp,message:{stop_reason:m.stop_reason,usage:{input_tokens:u.input_tokens,cache_read_input_tokens:u.cache_read_input_tokens,cache_creation_input_tokens:u.cache_creation_input_tokens,output_tokens:u.output_tokens}}}));}catch{}}}catch{}";
+  const command = `node -e ${JSON.stringify(parser)} "$HOME/.claude/projects/${project}/${sessionId.toLowerCase()}.jsonl" ${sessionId.toLowerCase()}`;
+  const args = buildSshBaseArgs({ allocateTty: false, sshBatchMode });
+  args.push(...buildSshTargetArgs(host), command);
+  return new Promise((resolve) => {
+    const child = spawnProcess(resolveSshExecutable(), args, { stdio: ["ignore", "pipe", "ignore"] });
+    let output = "";
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => { child.kill(); finish(null); }, 12_000);
+    child.stdout?.on("data", (chunk: Buffer) => { if (output.length < 256_000) output += chunk.toString("utf8"); });
+    child.once("error", () => finish(null));
+    child.once("exit", (code) => finish(code === 0 ? output : null));
+  });
 }
 
 function assertCanAcceptPrompt(managed: ManagedSession, normalizedData: string, byteCount: number, maxBytes: number): void {

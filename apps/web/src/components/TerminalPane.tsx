@@ -648,6 +648,10 @@ export function TerminalPane(props: Props) {
             </div>
           </dl>
           <dl className="terminal-usage-metrics" aria-label={`Codex usage for ${props.session.name}`}>
+            <div>
+              <dt>Trace</dt>
+              <dd title={[props.session.telemetry?.codexVersion, props.session.adapter, props.session.telemetry?.endpoint, props.session.telemetry?.threadId ? "Thread mapped" : "Thread unavailable", props.session.telemetry?.collectorInitialized ? "Collector initialized" : "Collector pending", props.session.telemetry?.tunnelState ? `SSH tunnel ${props.session.telemetry.tunnelState}` : undefined, props.session.telemetry?.lastTokenEventAt ? `Token ${props.session.telemetry.lastTokenEventAt}` : undefined, props.session.telemetry?.lastCompletedTurnEventAt ? `Turn ${props.session.telemetry.lastCompletedTurnEventAt}` : undefined, props.session.telemetry?.failureReason].filter(Boolean).join(" · ") || "Legacy session requires restart"}>{props.session.telemetry?.traceEnabled === false ? "Unavailable" : props.session.telemetry?.state === "connected" ? props.session.telemetry.collectorInitialized ? "Active" : "Starting" : props.session.telemetry?.state === "connecting" ? "Starting" : props.session.telemetry?.state === "disconnected" ? "Reconnecting" : props.session.telemetry?.state === "unavailable" ? "Unavailable" : props.session.telemetry ? "Stale" : "Restart required"}</dd>
+            </div>
             <div className="terminal-context-metric">
               <dt>Context</dt>
               <dd title={contextUsage.title}>

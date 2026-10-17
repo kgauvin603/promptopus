@@ -32,13 +32,7 @@ npm run build
 npm run local:start
 ```
 
-For per-session Context and Turns on newly created local Codex/tmux sessions, start with telemetry enabled:
-
-```bash
-npm run local:start:telemetry
-```
-
-This opt-in applies only to the launched backend process; it does not modify `.env.local`. Existing local sessions must be recreated without resume to use it.
+Per-session telemetry is enabled by default for newly created local and SSH Codex/tmux sessions, including sessions started with `npm run local:start`. `local:start:telemetry` remains as a compatibility alias. Existing sessions launched without telemetry show Restart required until recreated.
 
 Open `http://127.0.0.1:4321`, unlock with the owner token from `.env.local`, then add a local project or SSH host.
 
@@ -165,16 +159,23 @@ Promptopus includes a compact usage summary on the dashboard:
 - Dashboard account usage, refreshed on startup, socket reconnect, manual Refresh, and every 10 minutes by default.
 - Per-session Context and Turns for telemetry-enabled local and SSH tmux sessions, including saved sessions resumed through Promptopus.
 
-For an opt-in local session, Promptopus starts one private Codex App Server and a companion loopback proxy. The interactive TUI connects through that proxy with `codex --remote ws://127.0.0.1:<port>`, so Promptopus observes the TUI-owned structured stream without parsing terminal output. `thread/tokenUsage/updated` supplies Context; `turn/completed` supplies deduplicated completed-turn counts.
+For a fresh or exact-ID local resume, Promptopus starts one loopback Codex App Server, connects a collector with `initialize`/`initialized`, and launches the TUI directly with `codex --remote ws://127.0.0.1:<port>`. The collector maps the TUI-created thread from `thread/started` or uses the exact saved resume ID, then calls `thread/resume` to subscribe. A last-in-directory resume still uses the existing loopback proxy so its exact `thread/resume` request can be observed without a thread-list heuristic. `thread/tokenUsage/updated` supplies Context; eligible `turn/completed` notifications supply deduplicated completed-turn counts.
 
-Start the backend with `npm run local:start:telemetry`, then create or resume a local or SSH session through Promptopus. For SSH, Promptopus keeps the App Server and collector on this Mac and creates an SSH reverse tunnel bound to `127.0.0.1` on the remote host; the remote TUI runs with `--remote` against that private endpoint. The remote SSH server must allow TCP forwarding; if it rejects the loopback reverse forward, Promptopus fails the SSH launch visibly rather than silently starting an untracked session. Context and turn events received after the resumed session reconnects are tracked; historical metrics from before telemetry was enabled are not reconstructed. Attaching to an already-running remote tmux session cannot retrofit telemetry. A local App Server startup failure leaves the interactive terminal usable without telemetry. Account usage remains supported through the independent, read-only `account/usage/read` request. Cached dashboard values are marked stale while the browser socket is disconnected.
+For Codex CLI 0.162.1, Context uses `tokenUsage.last.totalTokens` as active occupancy and `modelContextWindow` as capacity. The percentage applies the CLI's 12,000-token baseline; `tokenUsage.total.totalTokens` is retained only as a cumulative diagnostic. Missing or stale token data shows Context unavailable. Per-session JSONL diagnostics are sanitized and rotate under `.local/traces`.
+
+For fresh or exact-ID SSH resumes, Promptopus starts the App Server in remote tmux on remote `127.0.0.1`, opens a separate SSH local forward for the collector, and runs the remote TUI directly against the remote loopback App Server. The tunnel is restored on reattach; the remote TUI remains connected to its App Server if the backend restarts. A last-in-directory resume uses the existing loopback reverse-forward proxy for exact thread mapping. The remote SSH server must allow TCP forwarding. Historical metrics from before telemetry was enabled are not reconstructed. An already-running legacy tmux session cannot be retrofitted safely. Account usage remains supported through the independent, read-only `account/usage/read` request.
 
 Configuration:
 
 ```dotenv
 PROMPTOPUS_USAGE_METRICS_ENABLED=true
 PROMPTOPUS_ACCOUNT_USAGE_REFRESH_MINUTES=10
-PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY=false
+PROMPTOPUS_TELEMETRY_ENABLED=true
+PROMPTOPUS_TRACING_ENABLED=true
+PROMPTOPUS_TURN_COUNT_ENABLED=true
+PROMPTOPUS_TOKEN_COUNT_ENABLED=true
+PROMPTOPUS_TRACE_MAX_MB=10
+PROMPTOPUS_TRACE_RETENTION_DAYS=7
 ```
 
 The account usage display intentionally shows only token usage totals and the period label when available. It does not display rate limits, remaining quota, plan limits, warnings, or upgrade messaging.
@@ -418,7 +419,7 @@ The wrapper installer creates these clickable files in `~/Projects`:
 ~/Projects/promptopus-save-stop.command
 ```
 
-`promptopus-start-telemetry.command` launches `local:start:telemetry`, which enables per-session Context and Turns for newly created local sessions without changing `.env.local`. The wrappers contain only `cd ~/Projects/promptopus` and the matching `npm run local:*` command. They do not contain owner tokens, private key paths, private key contents, or resume signatures.
+`promptopus-start-telemetry.command` remains a compatibility alias; both start wrappers use the default-on telemetry settings. The wrappers contain only `cd ~/Projects/promptopus` and the matching `npm run local:*` command.
 
 ### macOS Applications launcher
 
@@ -460,7 +461,7 @@ For the full owner runbook, use `docs/PRODUCTION_CHECKLIST.md`.
 
 ## macOS LaunchAgent
 
-The LaunchAgent runs Promptopus as your user at login without `sudo`. It forces `CODEX_MUX_HOST=127.0.0.1`, supplies Homebrew and system command paths for Codex and its plugins, enables App Server telemetry for local and SSH/tmux sessions, writes logs under `.local/logs`, and runs the compiled backend directly.
+The LaunchAgent runs Promptopus as your user at login without `sudo`. It forces `CODEX_MUX_HOST=127.0.0.1`, supplies Homebrew and system command paths, and uses the runtime default-on telemetry settings. It writes logs under `.local/logs` and runs the compiled backend directly.
 
 Install and start:
 

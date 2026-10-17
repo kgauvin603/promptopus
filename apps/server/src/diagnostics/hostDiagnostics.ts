@@ -8,9 +8,9 @@ import type {
   HostDiagnosticResult
 } from "@promptopus/shared/protocol";
 import type { HostConfig, HostRegistry } from "../config/hostRegistry.js";
-import { resolveCodexCommand, resolveTmuxExecutable } from "../config/localCommands.js";
+import { resolveAgentCommand, resolveTmuxExecutable } from "../config/localCommands.js";
 import { buildSshBaseArgs, buildSshTargetArgs, resolveSshExecutable } from "../sessions/adapters/SshTmuxCodexAdapter.js";
-import { parseCodexCommand, shellQuote } from "../utils/safeNames.js";
+import { parseAgentCommand, shellQuote, type SupportedCli } from "../utils/safeNames.js";
 
 const execFileAsync = promisify(execFile);
 const SSH_CHECK_TIMEOUT_MS = 15_000;
@@ -68,11 +68,12 @@ export async function runHostDiagnostics(options: {
     };
   }
 
-  if (host.adapter === "local-tmux-codex") {
+  const cli = cliForAdapter(host.adapter);
+  if (host.adapter === "local-tmux-codex" || host.adapter === "local-tmux-claude") {
     checks.push(skippedCheck("ssh-connect", "unknown", "Local Mac project target; SSH checks skipped.", "No SSH remediation is needed for local Mac project sessions."));
     checks.push(await runLocalPtyCheck());
     checks.push(runLocalTmuxCheck(options.localPathExtra));
-    checks.push(runLocalCodexCheck(host.codexCommand, options.localPathExtra));
+    checks.push(runLocalAgentCheck(host.codexCommand, cli, options.localPathExtra));
     checks.push(runLocalCwdCheck(cwd));
     return {
       hostId: host.id,
@@ -90,7 +91,7 @@ export async function runHostDiagnostics(options: {
     checks.push(...remoteSkippedChecks(connectCheck));
   } else {
     checks.push(await runSshCheck(host, options.sshBatchMode, "tmux", buildExecutableExistsCommand("tmux"), "tmux found and executable on remote PATH"));
-    checks.push(await runSshCheck(host, options.sshBatchMode, "codex", buildCodexExistsCommand(host.codexCommand), "codex executable found on remote"));
+    checks.push(await runSshCheck(host, options.sshBatchMode, "codex", buildAgentExistsCommand(host.codexCommand, cli), `${cli} executable found on remote`));
     checks.push(await runSshCheck(host, options.sshBatchMode, "cwd", `test -d ${shellQuote(cwd)}`, "cwd exists on remote"));
   }
 
@@ -126,14 +127,14 @@ async function runLocalPtyCheck(): Promise<HostDiagnosticCheck> {
   }
 }
 
-function runLocalCodexCheck(codexCommand: string, localPathExtra = ""): HostDiagnosticCheck {
-  const resolved = resolveCodexCommand(codexCommand, localPathExtra);
-  if (resolved) return passCheck("codex", `codex executable found locally: ${resolved.executable}`);
-  const [executable] = parseCodexCommand(codexCommand);
+function runLocalAgentCheck(command: string, cli: SupportedCli, localPathExtra = ""): HostDiagnosticCheck {
+  const resolved = resolveAgentCommand(command, cli, localPathExtra);
+  if (resolved) return passCheck("codex", `${cli} executable found locally: ${resolved.executable}`);
+  const [executable] = parseAgentCommand(command, cli);
   return failCheck("codex", {
-    category: "local-codex-missing",
-    message: `${executable} is not installed or not on the safe local PATH used by codex-mux.`,
-    remediation: "Install and authenticate Codex CLI locally, then retry. If Codex is installed in a custom directory, set CODEX_MUX_LOCAL_PATH_EXTRA. codex-mux does not store OpenAI credentials."
+    category: cli === "claude" ? "local-claude-missing" : "local-codex-missing",
+    message: `${executable} is not installed or not on the safe local PATH used by Promptopus.`,
+    remediation: `Install and authenticate ${cli === "claude" ? "Claude Code" : "Codex CLI"} locally, then retry. If it is installed in a custom directory, set CODEX_MUX_LOCAL_PATH_EXTRA. Promptopus does not store provider credentials.`
   });
 }
 
@@ -199,9 +200,9 @@ async function runSshCheck(
   }
 }
 
-function buildCodexExistsCommand(codexCommand: string): string {
-  const [executable] = parseCodexCommand(codexCommand);
-  if (!executable) throw new Error("codexCommand executable is required");
+function buildAgentExistsCommand(command: string, cli: SupportedCli): string {
+  const [executable] = parseAgentCommand(command, cli);
+  if (!executable) throw new Error(`${cli} executable is required`);
   return buildExecutableExistsCommand(executable);
 }
 
@@ -301,10 +302,11 @@ export function classifySshDiagnosticError(error: unknown, context: {
       };
     }
     if (context.checkName === "codex") {
+      const cli = context.target.host.includes("claude") ? "claude" : "codex";
       return {
-        category: "remote-codex-missing",
-        message: "SSH connected, but Codex CLI is not installed or not on PATH on the remote host.",
-        remediation: "Install Codex CLI on the remote host, authenticate it there, or update the saved codex command to an absolute codex executable path. codex-mux does not store OpenAI credentials."
+        category: cli === "claude" ? "remote-claude-missing" : "remote-codex-missing",
+        message: `SSH connected, but ${cli === "claude" ? "Claude Code" : "Codex CLI"} is not installed or not on PATH on the remote host.`,
+        remediation: `Install and authenticate ${cli === "claude" ? "Claude Code" : "Codex CLI"} on the remote host, or update the saved command to an absolute executable path. Promptopus does not store provider credentials.`
       };
     }
     if (context.checkName === "cwd") {
@@ -321,6 +323,10 @@ export function classifySshDiagnosticError(error: unknown, context: {
     message: sanitized,
     remediation: "Review the sanitized SSH diagnostic message and retry from Terminal with the manual command shown in the UI."
   };
+}
+
+function cliForAdapter(adapter: HostConfig["adapter"]): SupportedCli {
+  return adapter === "local-tmux-claude" || adapter === "ssh-tmux-claude" ? "claude" : "codex";
 }
 
 function passCheck(name: HostDiagnosticCheckName, message: string): HostDiagnosticCheck {

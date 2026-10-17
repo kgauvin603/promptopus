@@ -79,7 +79,13 @@ const EnvSchema = z.object({
   CODEX_MUX_CODEX_TUI_PET: z.string().regex(/^(?:inherit|[A-Za-z0-9_.:-]{1,64})$/).default("disabled"),
   PROMPTOPUS_USAGE_METRICS_ENABLED: z.enum(["true", "false"]).default("true"),
   PROMPTOPUS_ACCOUNT_USAGE_REFRESH_MINUTES: z.coerce.number().int().min(1).max(1_440).default(10),
-  PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY: z.enum(["true", "false"]).default("false"),
+  PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY: z.string().optional(),
+  PROMPTOPUS_TELEMETRY_ENABLED: z.string().optional(),
+  PROMPTOPUS_TRACING_ENABLED: z.string().optional(),
+  PROMPTOPUS_TURN_COUNT_ENABLED: z.string().optional(),
+  PROMPTOPUS_TOKEN_COUNT_ENABLED: z.string().optional(),
+  PROMPTOPUS_TRACE_MAX_MB: z.coerce.number().int().min(1).max(100).default(10),
+  PROMPTOPUS_TRACE_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
   PROMPTOPUS_TERMINAL_HEIGHT: cssLengthSchema().default("60vh"),
   PROMPTOPUS_TERMINAL_MAX_HEIGHT: cssLengthSchema().default("760px"),
   PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS: z.enum(["true", "false"]).default("true")
@@ -94,6 +100,9 @@ export type AppEnv = z.infer<typeof EnvSchema> & {
   usageMetricsEnabled: boolean;
   accountUsageRefreshMinutes: number;
   localAppServerTelemetry: boolean;
+  tracingEnabled: boolean;
+  turnCountEnabled: boolean;
+  tokenCountEnabled: boolean;
   localProjectRoots: string[];
   repoRoot: string;
 };
@@ -120,10 +129,22 @@ export function loadEnv(): AppEnv {
     collapseInactiveSessions: parsed.PROMPTOPUS_COLLAPSE_INACTIVE_SESSIONS === "true",
     usageMetricsEnabled: parsed.PROMPTOPUS_USAGE_METRICS_ENABLED === "true",
     accountUsageRefreshMinutes: parsed.PROMPTOPUS_ACCOUNT_USAGE_REFRESH_MINUTES,
-    localAppServerTelemetry: parsed.PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY === "true",
+    localAppServerTelemetry: telemetryFlag("PROMPTOPUS_TELEMETRY_ENABLED", parsed.PROMPTOPUS_TELEMETRY_ENABLED) && telemetryFlag("PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY", parsed.PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY),
+    tracingEnabled: telemetryFlag("PROMPTOPUS_TRACING_ENABLED", parsed.PROMPTOPUS_TRACING_ENABLED),
+    turnCountEnabled: telemetryFlag("PROMPTOPUS_TURN_COUNT_ENABLED", parsed.PROMPTOPUS_TURN_COUNT_ENABLED),
+    tokenCountEnabled: telemetryFlag("PROMPTOPUS_TOKEN_COUNT_ENABLED", parsed.PROMPTOPUS_TOKEN_COUNT_ENABLED),
     localProjectRoots: parseLocalProjectRoots(parsed.CODEX_MUX_LOCAL_PROJECT_ROOTS),
     repoRoot
   };
+}
+
+export function telemetryFlag(name: string, value: string | undefined): boolean {
+  if (value === undefined) return true;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1") return true;
+  if (normalized === "false" || normalized === "0") return false;
+  console.warn(`${name} has an invalid value; telemetry remains enabled.`);
+  return true;
 }
 
 function cssLengthSchema() {

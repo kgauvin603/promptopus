@@ -21,7 +21,7 @@ export function contextUsageDisplay(usage: SessionUsageSummary | undefined, stal
   const percent = clampPercent(context.usedPercent);
   const staleSuffix = stale ? " - stale" : "";
   return {
-    label: `${percent}% used${staleSuffix}`,
+    label: `${formatTokenCount(context.usedTokens ?? 0)} / ${formatTokenCount(context.modelContextWindow)} · ${percent.toFixed(1)}%${staleSuffix}`,
     percent,
     critical: percent >= 90,
     title: `${formatTokenCount(context.usedTokens ?? 0)} of ${formatTokenCount(context.modelContextWindow)} tokens used${staleSuffix}`
@@ -32,7 +32,7 @@ export function completedTurnsDisplay(usage: SessionUsageSummary | undefined, st
   const turns = usage?.turns;
   if (!turns || turns.state !== "available") {
     return {
-      label: stale ? "Unavailable - stale" : "Unavailable",
+      label: stale ? "Turns unavailable - stale" : "Turns unavailable",
       title: turns?.message ?? "Completed-turn telemetry is unavailable for interactive tmux sessions."
     };
   }
@@ -64,7 +64,7 @@ export function formatTokenCount(tokens: number): string {
 
 function clampPercent(percent: number): number {
   if (!Number.isFinite(percent)) return 0;
-  return Math.max(0, Math.min(100, Math.round(percent)));
+  return Math.max(0, Math.min(100, percent));
 }
 
 function trimTrailingZero(value: string): string {

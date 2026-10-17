@@ -68,27 +68,37 @@ export function assertSafeUploadFilename(filename: string): void {
   }
 }
 
-export function parseCodexCommand(command: string): string[] {
+export type SupportedCli = "codex" | "claude";
+
+export function parseAgentCommand(command: string, cli: SupportedCli): string[] {
   const argv = command.trim().split(/\s+/).filter((part) => part.length > 0);
-  if (argv.length === 0) throw new Error("codexCommand must not be empty");
+  if (argv.length === 0) throw new Error(`${cli} command must not be empty`);
 
   for (const token of argv) {
     if (!SAFE_COMMAND_TOKEN.test(token)) {
-      throw new Error(`Unsafe codexCommand token: ${token}`);
+      throw new Error(cli === "codex" ? `Unsafe codexCommand token: ${token}` : `Unsafe ${cli} command token: ${token}`);
     }
   }
 
   const executable = argv[0];
-  if (!executable) throw new Error("codexCommand executable is required");
-  if (executable.startsWith("-")) throw new Error("codexCommand executable must not start with '-'");
+  if (!executable) throw new Error(`${cli} command executable is required`);
+  if (executable.startsWith("-")) throw new Error(`${cli} command executable must not start with '-'`);
   if (executable.includes("/") && !executable.startsWith("/")) {
-    throw new Error("codexCommand executable must be a simple name or an absolute path");
+    throw new Error(`${cli} command executable must be a simple name or an absolute path`);
   }
-  if (path.posix.basename(executable) !== "codex") {
-    throw new Error("codexCommand executable must be codex");
+  if (path.posix.basename(executable) !== cli) {
+    throw new Error(`${cli} command executable must be ${cli}`);
   }
 
   return argv;
+}
+
+export function parseCodexCommand(command: string): string[] {
+  return parseAgentCommand(command, "codex");
+}
+
+export function parseClaudeCommand(command: string): string[] {
+  return parseAgentCommand(command, "claude");
 }
 
 export function shellQuote(value: string): string {

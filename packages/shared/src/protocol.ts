@@ -1,6 +1,6 @@
 export const PROTOCOL_VERSION = 5 as const;
 
-export type AdapterKind = "mock" | "ssh-tmux-codex" | "local-tmux-codex" | "local-pty" | "codex-app-server";
+export type AdapterKind = "mock" | "ssh-tmux-codex" | "local-tmux-codex" | "ssh-tmux-claude" | "local-tmux-claude" | "local-pty" | "codex-app-server";
 
 export type HostDiagnosticCheckName = "host-config" | "key" | "ssh-connect" | "tmux" | "codex" | "cwd" | "pty";
 
@@ -21,6 +21,8 @@ export type HostDiagnosticCategory =
   | "local-cwd-not-allowlisted"
   | "local-tmux-missing"
   | "local-codex-missing"
+  | "local-claude-missing"
+  | "remote-claude-missing"
   | "local-pty-unavailable"
   | "local-resume-id-invalid"
   | "local-codex-resume-failed"
@@ -153,6 +155,22 @@ export interface SessionTelemetrySummary {
   failureReason?: string;
   completedTurns?: number;
   completedTurnKeys?: string[];
+  endpoint?: string;
+  proxyEndpoint?: string;
+  codexVersion?: string;
+  appServerPid?: number;
+  collectorInitialized?: boolean;
+  traceEnabled?: boolean;
+  tunnelState?: "connected" | "disconnected";
+  lastTokenEventAt?: string;
+  lastCompletedTurnEventAt?: string;
+  activeContextTokens?: number;
+  modelContextWindow?: number;
+  cumulativeTokens?: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
 }
 
 export interface TerminalSize {
@@ -189,6 +207,11 @@ export interface SessionContextUsageSummary {
   usedTokens?: number;
   modelContextWindow?: number;
   usedPercent?: number;
+  cumulativeTokens?: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
   updatedAt?: string;
   source?: string;
   message?: string;

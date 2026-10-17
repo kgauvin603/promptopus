@@ -1,4 +1,3 @@
-import path from "node:path";
 import fs from "node:fs";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
@@ -13,6 +12,8 @@ import { SessionStore } from "./db/sessionStore.js";
 import { runHostDiagnostics } from "./diagnostics/hostDiagnostics.js";
 import { SessionManager } from "./sessions/SessionManager.js";
 import { CodexAppServerAccountUsageProvider } from "./telemetry/CodexAppServerAccountUsageProvider.js";
+import { createSessionTrace } from "./telemetry/SessionTrace.js";
+import path from "node:path";
 import { authorizeUpgrade, createTerminalSocketServer, isAllowedBrowserOrigin } from "./ws/terminalSocket.js";
 
 export async function buildApp(env: AppEnv) {
@@ -34,6 +35,7 @@ export async function buildApp(env: AppEnv) {
     localProjectRoots: env.localProjectRoots ?? [],
     sshKeyRegistry
   });
+  const trace = env.tracingEnabled ? createSessionTrace(path.join(env.repoRoot, ".local", "traces"), env.PROMPTOPUS_TRACE_MAX_MB * 1024 * 1024, env.PROMPTOPUS_TRACE_RETENTION_DAYS) : undefined;
   const sessionManager = new SessionManager({
     hostRegistry,
     auditLog,
@@ -74,7 +76,10 @@ export async function buildApp(env: AppEnv) {
       accountUsageRefreshMinutes: env.accountUsageRefreshMinutes,
       ...(env.usageMetricsEnabled ? { accountUsageProvider: new CodexAppServerAccountUsageProvider() } : {})
     },
-    localAppServerTelemetry: env.localAppServerTelemetry
+    localAppServerTelemetry: env.localAppServerTelemetry,
+    turnCountEnabled: env.turnCountEnabled,
+    tokenCountEnabled: env.tokenCountEnabled,
+    ...(trace ? { trace } : {})
   });
   // Start the one global read without delaying server availability. Failures
   // intentionally surface as Unavailable in the dashboard.

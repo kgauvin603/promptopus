@@ -87,10 +87,7 @@ function plistXml(options) {
     CODEX_MUX_ALLOW_NON_LOOPBACK: "false",
     // launchd starts with only the system PATH. Codex plugins (including
     // Data Analytics) invoke `node`, so include the standard Homebrew paths.
-    PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-    // Telemetry App Servers are enabled for local and SSH/tmux sessions. The local
-    // App Server binds only to loopback and SSH sessions use a reverse loopback tunnel.
-    PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY: "true"
+    PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
   };
 
   return `<?xml version="1.0" encoding="UTF-8"?>

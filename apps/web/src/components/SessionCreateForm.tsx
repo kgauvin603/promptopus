@@ -57,7 +57,8 @@ export function SessionCreateForm({
     matchingResume?.strategy === "last-in-cwd" &&
     differentNameResumeNames.length > 0
   );
-  const selectedIsLocal = selectedHost?.adapter === "local-tmux-codex";
+  const selectedIsLocal = selectedHost?.adapter === "local-tmux-codex" || selectedHost?.adapter === "local-tmux-claude";
+  const selectedIsClaude = selectedHost?.adapter === "local-tmux-claude" || selectedHost?.adapter === "ssh-tmux-claude";
 
   useEffect(() => {
     if (enabledHosts.length === 0) {
@@ -97,7 +98,7 @@ export function SessionCreateForm({
   const limitMessage = maxLiveSessionsMessage(maxLiveSessions);
 
   return (
-    <form className="session-form" onSubmit={submit} aria-label="Start a Codex terminal session">
+    <form className="session-form" onSubmit={submit} aria-label="Start an AI terminal session">
       <div className="session-form-status">
         <span className={atLiveSessionLimit ? "live-count at-limit" : "live-count"}>
           Live sessions: {liveSessionCount} / {maxLiveSessions}
@@ -138,7 +139,7 @@ export function SessionCreateForm({
             aria-label="Optional session name"
           />
         </label>
-        <label className="checkbox-label resume-toggle">
+        {!selectedIsClaude ? <label className="checkbox-label resume-toggle">
           <input
             type="checkbox"
             checked={resumePrevious}
@@ -146,7 +147,7 @@ export function SessionCreateForm({
             disabled={atLiveSessionLimit || !selectedHost}
           />
           Resume previous Codex conversation if available
-        </label>
+        </label> : null}
         <button type="submit" disabled={startDisabled} aria-describedby={atLiveSessionLimit ? "session-limit-message" : undefined}>
           Start session
         </button>
@@ -155,7 +156,9 @@ export function SessionCreateForm({
         <div className="inline-notice" role="status">{socketMessage}</div>
       ) : null}
       <div className="resume-indicator" aria-live="polite">
-        {trimmedName
+        {selectedIsClaude
+          ? "Claude Code sessions run in tmux. Codex resume memory and telemetry are unavailable for this session type."
+          : trimmedName
           ? matchingResume
             ? (
                 <>

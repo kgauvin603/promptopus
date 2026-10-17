@@ -11,7 +11,7 @@ import {
   isPathAllowed,
   normalizeLocalPath,
   normalizeRemotePath,
-  parseCodexCommand
+  parseAgentCommand
 } from "../utils/safeNames.js";
 import type { SshKeyRegistry } from "./sshKeyRegistry.js";
 
@@ -39,11 +39,11 @@ const HostSchema = z.object({
   allowedCwds: z.array(z.string().min(1)).min(1),
   codexCommand: z.string().min(1).default("codex"),
   enabled: z.boolean().default(true),
-  adapter: z.enum(["mock", "ssh-tmux-codex", "local-tmux-codex", "local-pty", "codex-app-server"]).default("ssh-tmux-codex"),
+  adapter: z.enum(["mock", "ssh-tmux-codex", "local-tmux-codex", "ssh-tmux-claude", "local-tmux-claude", "local-pty", "codex-app-server"]).default("ssh-tmux-codex"),
   tmuxPrefix: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, "tmuxPrefix may contain only letters, digits, underscores, and hyphens").optional(),
   appServer: AppServerOptionsSchema
 }).superRefine((host, ctx) => {
-  if (host.adapter === "mock" || host.adapter === "local-tmux-codex") return;
+  if (host.adapter === "mock" || isLocalTmuxAdapter(host.adapter)) return;
   const hasAlias = typeof host.sshAlias === "string" && host.sshAlias.length > 0;
   const hasStructured = host.ssh !== undefined;
   if (hasAlias === hasStructured) {
@@ -148,7 +148,7 @@ export class HostRegistry {
   }
 
   assertAllowedCwd(host: HostConfig, cwd: string): string {
-    if (host.adapter === "local-tmux-codex") {
+    if (isLocalTmuxAdapter(host.adapter)) {
       const normalized = normalizeLocalPath(cwd);
       if (!isLocalPathAllowed(normalized, host.allowedCwds)) {
         throw new Error(`cwd is outside allowlist for ${host.id}: ${normalized}`);
@@ -188,7 +188,7 @@ export class HostRegistry {
       ...input,
       id
     } as HostMutationInput;
-    if (input.adapter === "local-tmux-codex") {
+    if (input.adapter !== undefined && isLocalTmuxAdapter(input.adapter)) {
       delete merged.ssh;
       delete merged.sshAlias;
     }
@@ -234,17 +234,17 @@ export class HostRegistry {
     const normalizedHost: HostConfig = {
       ...host,
       label: host.label.trim(),
-      defaultCwd: host.adapter === "local-tmux-codex" ? normalizeLocalPath(host.defaultCwd) : normalizeRemotePath(host.defaultCwd),
-      allowedCwds: host.adapter === "local-tmux-codex"
+      defaultCwd: isLocalTmuxAdapter(host.adapter) ? normalizeLocalPath(host.defaultCwd) : normalizeRemotePath(host.defaultCwd),
+      allowedCwds: isLocalTmuxAdapter(host.adapter)
         ? host.allowedCwds.map((allowed) => normalizeLocalPath(allowed))
         : host.allowedCwds.map((allowed) => normalizeRemotePath(allowed))
     };
 
-    if (normalizedHost.adapter === "local-tmux-codex") {
+    if (isLocalTmuxAdapter(normalizedHost.adapter)) {
       if (normalizedHost.sshAlias || normalizedHost.ssh) {
         throw new Error(`Local host ${host.id} must not define sshAlias or structured ssh`);
       }
-      parseCodexCommand(normalizedHost.codexCommand);
+      parseAgentCommand(normalizedHost.codexCommand, cliForAdapter(normalizedHost.adapter));
       const roots = this.options.localProjectRoots ?? [];
       if (roots.length > 0) {
         for (const allowed of normalizedHost.allowedCwds) {
@@ -258,7 +258,7 @@ export class HostRegistry {
       if (hasAlias === hasStructured) {
         throw new Error(`Host ${host.id} must define exactly one of sshAlias or structured ssh`);
       }
-      parseCodexCommand(normalizedHost.codexCommand);
+      parseAgentCommand(normalizedHost.codexCommand, cliForAdapter(normalizedHost.adapter));
       if (hasAlias) assertSafeSshAlias(normalizedHost.sshAlias ?? "");
       if (normalizedHost.ssh) {
         assertSafeHostAddress(normalizedHost.ssh.host);
@@ -285,7 +285,7 @@ export class HostRegistry {
       }
     }
 
-    const defaultCwdAllowed = normalizedHost.adapter === "local-tmux-codex"
+    const defaultCwdAllowed = isLocalTmuxAdapter(normalizedHost.adapter)
       ? isLocalPathAllowed(normalizedHost.defaultCwd, normalizedHost.allowedCwds)
       : isPathAllowed(normalizedHost.defaultCwd, normalizedHost.allowedCwds);
     if (!defaultCwdAllowed) {
@@ -301,7 +301,7 @@ export class HostRegistry {
         connectionSummary: "mock local session"
       };
     }
-    if (host.adapter === "local-tmux-codex") {
+    if (isLocalTmuxAdapter(host.adapter)) {
       return {
         sshMode: "local",
         connectionSummary: "Local Mac project; no SSH"
@@ -354,6 +354,14 @@ export class HostRegistry {
     fs.writeFileSync(resolved, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     fs.chmodSync(resolved, 0o600);
   }
+}
+
+function isLocalTmuxAdapter(adapter: AdapterKind): boolean {
+  return adapter === "local-tmux-codex" || adapter === "local-tmux-claude";
+}
+
+function cliForAdapter(adapter: AdapterKind): "codex" | "claude" {
+  return adapter === "local-tmux-claude" || adapter === "ssh-tmux-claude" ? "claude" : "codex";
 }
 
 function formatHostsFileError(file: string, error: z.ZodError): string {

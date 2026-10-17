@@ -7,12 +7,12 @@ import { accountUsageDisplay, completedTurnsDisplay, contextUsageDisplay, format
 
 test("context usage displays available percentage and critical state", () => {
   const display = contextUsageDisplay(sessionUsage(72), false);
-  assert.equal(display.label, "72% used");
+  assert.equal(display.label, "72 / 100 · 72.0%");
   assert.equal(display.percent, 72);
   assert.equal(display.critical, false);
 
   const critical = contextUsageDisplay(sessionUsage(90), false);
-  assert.equal(critical.label, "90% used");
+  assert.equal(critical.label, "90 / 100 · 90.0%");
   assert.equal(critical.critical, true);
 });
 
@@ -27,7 +27,7 @@ test("missing context window shows Context unavailable", () => {
 });
 
 test("disconnected values are marked stale", () => {
-  assert.equal(contextUsageDisplay(sessionUsage(50), true).label, "50% used - stale");
+  assert.equal(contextUsageDisplay(sessionUsage(50), true).label, "50 / 100 · 50.0% - stale");
   assert.equal(completedTurnsDisplay(sessionUsage(50), true).label, "46 - stale");
   assert.equal(accountUsageDisplay(accountUsage(), true).label, "3.2M tokens this week · Jul 13 - Jul 19 - stale");
 });

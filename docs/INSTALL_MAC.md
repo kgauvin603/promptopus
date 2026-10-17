@@ -261,3 +261,9 @@ npm run local:stop
 
 If another app needs the port, change `CODEX_MUX_PORT` and
 `CODEX_MUX_PUBLIC_ORIGIN` in `.env.local`, then restart.
+
+# Session telemetry
+
+New local and SSH Codex sessions attempt structured tracing, turn counting, and token/context counting by default after installation or upgrade. Missing settings mean enabled; `true`/`1` enable and `false`/`0` disable each setting. Invalid boolean values warn and fall back to enabled. The optional settings are `PROMPTOPUS_TELEMETRY_ENABLED`, `PROMPTOPUS_TRACING_ENABLED`, `PROMPTOPUS_TURN_COUNT_ENABLED`, and `PROMPTOPUS_TOKEN_COUNT_ENABLED`. Trace files rotate at `PROMPTOPUS_TRACE_MAX_MB=10` and expire after `PROMPTOPUS_TRACE_RETENTION_DAYS=7` under `.local/traces`.
+
+Older `.env.local` files do not need migration. If they explicitly contain `PROMPTOPUS_LOCAL_APP_SERVER_TELEMETRY=false`, remove that legacy opt-out or set it to `true` to use default-on telemetry. Existing running sessions are left alone; recreate a legacy session to instrument it.

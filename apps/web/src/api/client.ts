@@ -14,7 +14,7 @@ export class RestApiError extends Error {
 export interface HostFormPayload {
   id: string;
   label: string;
-  adapter: "mock" | "ssh-tmux-codex" | "local-tmux-codex" | "local-pty" | "codex-app-server";
+  adapter: "mock" | "ssh-tmux-codex" | "local-tmux-codex" | "ssh-tmux-claude" | "local-tmux-claude" | "local-pty" | "codex-app-server";
   enabled: boolean;
   defaultCwd: string;
   allowedCwds: string[];

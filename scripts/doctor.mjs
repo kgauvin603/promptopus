@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 
 const root = findRepoRoot(process.cwd());
 const checks = [];
@@ -228,6 +229,34 @@ check("npm", () => command("npm"));
 check("ssh", () => command("ssh", ["-V"]), requiresSshTooling);
 check("tmux", () => localTool("tmux", ["-V"]), false);
 check("codex", () => localTool("codex", ["--version"]), false);
+check("Codex App Server", () => {
+  const help = command("codex", ["app-server", "--help"]);
+  const full = execFileSync(resolveLocalExecutable("codex") ?? "codex", ["app-server", "--help"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  if (!full.includes("--listen")) throw new Error("installed Codex lacks --listen");
+  return `${help}; loopback WebSocket supported`;
+}, false);
+check("Codex remote TUI", () => {
+  const full = execFileSync(resolveLocalExecutable("codex") ?? "codex", ["--help"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  if (!full.includes("--remote")) throw new Error("installed Codex lacks --remote");
+  return "--remote available";
+}, false);
+check("telemetry defaults", () => {
+  const names = ["PROMPTOPUS_TELEMETRY_ENABLED", "PROMPTOPUS_TRACING_ENABLED", "PROMPTOPUS_TURN_COUNT_ENABLED", "PROMPTOPUS_TOKEN_COUNT_ENABLED"];
+  return names.map((name) => `${name}=${envValue(name) ?? "true (default)"}`).join(", ");
+}, false);
+check("trace directory", () => {
+  const dir = path.join(root, ".local", "traces");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.accessSync(dir, fs.constants.W_OK);
+  return "writable";
+}, false);
+check("SSH forwarding", () => {
+  const result = spawnSync(resolveLocalExecutable("ssh") ?? "ssh", ["-h"], { encoding: "utf8" });
+  const full = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+  if (!full.includes("-L") || !full.includes("-R")) throw new Error("OpenSSH local and remote forwarding options unavailable");
+  return "-L and -R supported locally; remote hosts require an on-demand check";
+}, false);
+check("loopback endpoint", () => execFileSync(process.execPath, ["-e", "require('net').createServer().listen(0,'127.0.0.1',function(){this.close()})"], { encoding: "utf8", timeout: 3000 }) || "127.0.0.1 ephemeral port available", false);
 check("Codex TUI defaults", () => {
   const animations = codexTuiAnimations();
   const pet = codexTuiPet();
@@ -286,6 +315,31 @@ check("local project targets", () => {
   if (missing.length > 0) throw new Error(missing.map((host) => `${host.id}: ${host.cwd}`).join(", "));
   return localHosts.map((host) => `${host.id}: ${host.defaultCwd}`).join(", ");
 }, false);
+
+const remoteIndex = process.argv.indexOf("--remote");
+if (remoteIndex !== -1) {
+  const hostId = process.argv[remoteIndex + 1];
+  if (!hostId || !/^[a-z0-9][a-z0-9_.-]{0,63}$/.test(hostId)) {
+    checks.push({ name: "remote telemetry", status: "FAIL", detail: "Provide a configured host id: npm run doctor -- --remote <host-id>" });
+  } else {
+    try {
+      const [{ HostRegistry }, { SshKeyRegistry }, { verifyRemoteCodexTelemetry, verifyRemoteForwarding }] = await Promise.all([
+        import("../apps/server/dist/config/hostRegistry.js"),
+        import("../apps/server/dist/config/sshKeyRegistry.js"),
+        import("../apps/server/dist/sessions/adapters/SshTmuxCodexAdapter.js")
+      ]);
+      const keys = SshKeyRegistry.load(path.relative(root, keysFile), root);
+      const hosts = HostRegistry.loadWithOptions(path.relative(root, hostsFile), root, { enableAppServer: true, sshKeyRegistry: keys });
+      const host = hosts.getEnabled(hostId);
+      if (host.adapter !== "ssh-tmux-codex") throw new Error("Selected host is not an SSH Codex host.");
+      const version = await verifyRemoteCodexTelemetry(host, true);
+      await verifyRemoteForwarding(host, true);
+      checks.push({ name: "remote telemetry", status: "OK", detail: `${hostId}: ${version}; App Server, --remote, and SSH forwarding available` });
+    } catch {
+      checks.push({ name: "remote telemetry", status: "FAIL", detail: `${hostId}: check failed; verify SSH reachability, forwarding policy, and remote Codex version` });
+    }
+  }
+}
 
 function enabledLocalProjectTargets() {
   if (!fs.existsSync(hostsFile)) return [];

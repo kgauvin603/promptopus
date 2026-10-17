@@ -13,12 +13,14 @@ interface Props {
 }
 
 type HostMode = "structured" | "alias" | "local" | "mock";
+type Agent = "codex" | "claude";
 
 interface FormState {
   existingId: string;
   id: string;
   label: string;
   mode: HostMode;
+  agent: Agent;
   enabled: boolean;
   sshAlias: string;
   sshHost: string;
@@ -41,6 +43,7 @@ const emptyForm: FormState = {
   id: "",
   label: "",
   mode: "structured",
+  agent: "codex",
   enabled: true,
   sshAlias: "",
   sshHost: "",
@@ -80,6 +83,7 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
       id: host.id,
       label: host.label,
       mode: host.sshMode === "mock" ? "mock" : host.sshMode === "local" ? "local" : host.sshMode === "alias" ? "alias" : "structured",
+      agent: host.adapter === "local-tmux-claude" || host.adapter === "ssh-tmux-claude" ? "claude" : "codex",
       enabled: host.enabled,
       sshAlias: host.sshAlias ?? "",
       sshHost: host.ssh?.host ?? "",
@@ -120,6 +124,7 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
       id: safeHostId(project.name),
       label: `${project.name} local`,
       mode: "local",
+      agent: form.agent,
       enabled: true,
       sshAlias: "",
       sshHost: "",
@@ -260,6 +265,13 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
             {form.mode === "mock" ? <option value="mock">Mock</option> : null}
           </select>
         </label>
+        <label>
+          Assistant
+          <select value={form.agent} onChange={(event) => setField("agent", event.target.value as Agent)} disabled={form.mode === "mock"}>
+            <option value="codex">Codex</option>
+            <option value="claude">Claude Code</option>
+          </select>
+        </label>
         <label className="checkbox-label">
           <input type="checkbox" checked={form.enabled} onChange={(event) => setField("enabled", event.target.checked)} />
           Enabled
@@ -300,7 +312,7 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
 
         {form.mode === "local" ? (
           <div className="form-note">
-            Local Mac project sessions run Codex directly on this MacBook. No SSH key is required. Only allowlist project directories you trust.
+            Local Mac project sessions run {form.agent === "claude" ? "Claude Code" : "Codex"} directly on this MacBook. No SSH key is required. Only allowlist project directories you trust.
           </div>
         ) : null}
 
@@ -313,8 +325,8 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
           <textarea value={form.allowedCwds} onChange={(event) => setField("allowedCwds", event.target.value)} required rows={3} />
         </label>
         <label>
-          Codex command
-          <input value={form.codexCommand} onChange={(event) => setField("codexCommand", event.target.value)} required placeholder="codex" />
+          {form.agent === "claude" ? "Claude Code command" : "Codex command"}
+          <input value={form.codexCommand} onChange={(event) => setField("codexCommand", event.target.value)} required placeholder={form.agent === "claude" ? "claude" : "codex"} />
         </label>
         <label>
           tmux prefix
@@ -421,7 +433,11 @@ function manualDiagnosticCommands(host: HostSummary, keys: SshKeySummary[], resu
 }
 
 function buildPayload(form: FormState): HostFormPayload {
-  const adapter: AdapterKind = form.mode === "mock" ? "mock" : form.mode === "local" ? "local-tmux-codex" : "ssh-tmux-codex";
+  const adapter: AdapterKind = form.mode === "mock"
+    ? "mock"
+    : form.mode === "local"
+      ? form.agent === "claude" ? "local-tmux-claude" : "local-tmux-codex"
+      : form.agent === "claude" ? "ssh-tmux-claude" : "ssh-tmux-codex";
   const base: HostFormPayload = {
     id: form.id.trim(),
     label: form.label.trim(),
@@ -429,7 +445,7 @@ function buildPayload(form: FormState): HostFormPayload {
     enabled: form.enabled,
     defaultCwd: form.defaultCwd.trim(),
     allowedCwds: form.allowedCwds.split(/\r?\n|,/).map((cwd) => cwd.trim()).filter(Boolean),
-    codexCommand: form.codexCommand.trim() || "codex",
+    codexCommand: form.codexCommand.trim() || (form.agent === "claude" ? "claude" : "codex"),
     ...(form.tmuxPrefix.trim() ? { tmuxPrefix: form.tmuxPrefix.trim() } : {})
   };
   if (form.mode === "structured") {

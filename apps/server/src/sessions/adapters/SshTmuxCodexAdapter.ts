@@ -1,7 +1,8 @@
 import { spawn as spawnProcess, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import type { ResumeStrategy } from "@promptopus/shared/protocol";
+import { createConnection } from "node:net";
+import type { ResumeStrategy, SessionTelemetrySummary } from "@promptopus/shared/protocol";
 import type { HostConfig } from "../../config/hostRegistry.js";
 import type { CodexTuiLaunchConfig } from "../codexTuiConfig.js";
 import { applyCodexTuiLaunchOverrides } from "../codexTuiConfig.js";
@@ -10,13 +11,14 @@ import {
   assertSafeSshAlias,
   assertSafeUnixUser,
   normalizeRemotePath,
-  parseCodexCommand,
+  parseAgentCommand,
   sanitizeTmuxName,
-  shellQuote
+  shellQuote,
+  type SupportedCli
 } from "../../utils/safeNames.js";
 import { parseSafeResumeArg } from "../codexResume.js";
 import type { StructuredProcessEvent, TerminalExit, TerminalProcess } from "../TerminalProcess.js";
-import { startLocalAppServerTelemetry } from "../../telemetry/LocalAppServerTelemetry.js";
+import { allocateLoopbackPort, startDirectForwardedTelemetry, startForwardedAppServerTelemetry, stopLocalAppServerTelemetry, type LocalAppServerTelemetryOptions } from "../../telemetry/LocalAppServerTelemetry.js";
 
 export type CodexResumeLaunch =
   | { strategy: Extract<ResumeStrategy, "session-id">; resumeArg: string }
@@ -66,7 +68,8 @@ export interface SshTmuxOptions {
   resume?: CodexResumeLaunchInput;
   resumeArg?: string;
   codexTui?: CodexTuiLaunchConfig;
-  telemetry?: { sessionId: string };
+  telemetry?: { sessionId: string; previous?: SessionTelemetrySummary | undefined };
+  claudeSessionId?: string;
 }
 
 interface SshTmuxArgsOptions {
@@ -78,7 +81,8 @@ interface SshTmuxArgsOptions {
   resume?: CodexResumeLaunchInput;
   resumeArg?: string;
   codexTui?: CodexTuiLaunchConfig;
-  remoteTelemetry?: { remotePort: number; localProxyPort: number };
+  remoteTelemetry?: { remotePort?: number; localProxyPort?: number; localForwardPort: number; remoteAppServerPort: number; direct?: boolean };
+  claudeSessionId?: string;
 }
 
 export type SshTmuxStartMode = "create-or-attach" | "attach-existing";
@@ -92,6 +96,9 @@ export class SshTmuxCodexProcess implements TerminalProcess {
   private pendingResize: { cols: number; rows: number } | undefined;
   private lastSize: { cols: number; rows: number };
   private closed = false;
+  private permanentlyKilled = false;
+  private tunnelProcess: ChildProcess | undefined;
+  private tunnelRetry: NodeJS.Timeout | undefined;
 
   constructor(private readonly options: SshTmuxOptions) {
     this.lastSize = { cols: options.cols, rows: options.rows };
@@ -122,14 +129,19 @@ export class SshTmuxCodexProcess implements TerminalProcess {
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.tunnelRetry) clearTimeout(this.tunnelRetry);
     this.terminalProcess?.kill();
+    this.tunnelProcess?.kill();
   }
 
   kill(): void {
-    if (this.closed) return;
+    if (this.permanentlyKilled) return;
+    this.permanentlyKilled = true;
     this.closed = true;
+    if (this.tunnelRetry) clearTimeout(this.tunnelRetry);
     this.killRemoteTmuxSession();
     this.terminalProcess?.kill();
+    this.tunnelProcess?.kill();
   }
 
   async sendSaveCloseCommand(command: SaveCloseCommand): Promise<boolean> {
@@ -168,11 +180,26 @@ export class SshTmuxCodexProcess implements TerminalProcess {
       const { host, cwd, tmuxName, cols, rows, sshBatchMode, mode, resume, resumeArg } = this.options;
       const sshExecutable = resolveSshExecutable();
       let remoteTelemetry: SshTmuxArgsOptions["remoteTelemetry"];
-      if (this.options.telemetry && mode !== "attach-existing") {
+      let remoteCodexVersion: string | undefined;
+      let remoteServerStarted = false;
+      if (this.options.telemetry && (mode !== "attach-existing" || this.options.telemetry.previous?.threadId)) {
         try {
-          const telemetry = await startLocalAppServerTelemetry({
+          if (mode !== "attach-existing") remoteCodexVersion = await verifyRemoteCodexTelemetry(host, sshBatchMode);
+          const localForwardPort = await allocateLoopbackPort();
+          const previous = this.options.telemetry.previous;
+          const resumeLaunch = normalizeResumeLaunch(resume ?? resumeArg);
+          const resumeThreadId = resumeLaunch?.strategy === "session-id" ? parseSafeResumeArg(resumeLaunch.resumeArg)?.resumeArg : undefined;
+          const direct = mode === "attach-existing" ? previous?.endpoint === previous?.proxyEndpoint : resumeLaunch?.strategy !== "last-in-cwd";
+          const remoteAppPort = remoteAppServerPort(this.options.telemetry.sessionId);
+          if (direct) {
+            if (mode !== "attach-existing") { await startRemoteAppServer(host, tmuxName, sshBatchMode, remoteAppPort); remoteServerStarted = true; }
+            await this.connectCollectorTunnel(localForwardPort, remoteAppPort);
+          }
+          const initialThreadId = previous?.threadId ?? resumeThreadId;
+          const telemetryOptions: LocalAppServerTelemetryOptions = {
             sessionId: this.options.telemetry.sessionId,
             cwd,
+            ...(initialThreadId ? { initialThreadId } : {}),
             onEvent: (event) => this.emitStructuredEvent(event),
             onState: (state, reason) => this.emitStructuredEvent({
               kind: "thread",
@@ -180,13 +207,20 @@ export class SshTmuxCodexProcess implements TerminalProcess {
               summary: "Telemetry state",
               details: { state, reason, transport: "ssh" }
             })
-          });
-          remoteTelemetry = {
-            remotePort: remoteTelemetryPort(this.options.telemetry.sessionId),
-            localProxyPort: loopbackPort(telemetry.endpoint)
           };
+          const telemetry = direct
+            ? await startDirectForwardedTelemetry(telemetryOptions, localForwardPort, `ws://127.0.0.1:${remoteAppPort}`)
+            : await startForwardedAppServerTelemetry(telemetryOptions, localForwardPort);
+          remoteTelemetry = direct
+            ? { localForwardPort, remoteAppServerPort: remoteAppPort, direct: true }
+            : { remotePort: remoteTelemetryPort(this.options.telemetry.sessionId), localProxyPort: loopbackPort(telemetry.endpoint), localForwardPort, remoteAppServerPort: remoteAppPort };
+          this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/endpoint", summary: "Telemetry endpoint", details: { endpoint: `ws://127.0.0.1:${remoteAppPort}`, proxyEndpoint: direct ? `ws://127.0.0.1:${remoteAppPort}` : telemetry.endpoint, transport: "ssh", codexVersion: remoteCodexVersion ?? previous?.codexVersion } });
         } catch {
-          // The interactive SSH session remains usable when telemetry cannot start.
+          this.tunnelProcess?.kill();
+          this.tunnelProcess = undefined;
+          if (this.options.telemetry) stopLocalAppServerTelemetry(this.options.telemetry.sessionId);
+          if (remoteServerStarted) void stopRemoteAppServer(host, tmuxName, sshBatchMode);
+          this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/state", summary: "Telemetry unavailable", details: { state: "disconnected", transport: "ssh", reason: "Remote Codex capability check, App Server, or forwarding setup failed." } });
         }
       }
       const args = buildSshTmuxCodexArgs({
@@ -206,12 +240,14 @@ export class SshTmuxCodexProcess implements TerminalProcess {
       const launchSize = this.consumePendingResize() ?? { cols, rows };
       const launch = await this.launchSshProcess(sshExecutable, args, launchSize.cols, launchSize.rows);
       this.terminalProcess = launch.process;
+      if (remoteTelemetry && !remoteTelemetry.direct) this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/tunnel", summary: "SSH tunnel connected", details: { state: "connected" } });
       if (this.closed) {
         this.terminalProcess.kill();
         return;
       }
       this.terminalProcess.onData((data) => this.emit(data));
       this.terminalProcess.onExit((event) => {
+        if (remoteTelemetry && !remoteTelemetry.direct) this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/tunnel", summary: "SSH tunnel disconnected", details: { state: "disconnected" } });
         this.closed = true;
         const signal = event.signal == null ? null : String(event.signal);
         for (const callback of this.exitCallbacks) callback({ exitCode: event.exitCode, signal });
@@ -232,6 +268,32 @@ export class SshTmuxCodexProcess implements TerminalProcess {
 
   private emitStructuredEvent(event: StructuredProcessEvent): void {
     for (const callback of this.structuredEventCallbacks) callback(event);
+  }
+
+  private async connectCollectorTunnel(localPort: number, remotePort: number): Promise<void> {
+    if (this.closed) return;
+    const child = await startCollectorTunnel(this.options.host, this.options.sshBatchMode, localPort, remotePort);
+    if (this.closed) { child.kill(); return; }
+    this.tunnelProcess = child;
+    this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/tunnel", summary: "SSH tunnel connected", details: { state: "connected" } });
+    child.once("exit", () => {
+      if (this.tunnelProcess !== child) return;
+      this.tunnelProcess = undefined;
+      if (this.closed) return;
+      this.emitStructuredEvent({ kind: "thread", method: "promptopus/telemetry/tunnel", summary: "SSH tunnel reconnecting", details: { state: "reconnecting" } });
+      const retry = async () => {
+        if (this.closed || this.tunnelProcess) return;
+        try { await this.connectCollectorTunnel(localPort, remotePort); }
+        catch {
+          if (!this.closed) {
+            this.tunnelRetry = setTimeout(() => { void retry(); }, 2000);
+            this.tunnelRetry.unref();
+          }
+        }
+      };
+      this.tunnelRetry = setTimeout(() => { void retry(); }, 500);
+      this.tunnelRetry.unref();
+    });
   }
 
   private consumePendingResize(): { cols: number; rows: number } | undefined {
@@ -283,7 +345,7 @@ export class SshTmuxCodexProcess implements TerminalProcess {
   private killRemoteTmuxSession(): void {
     const { host, tmuxName, sshBatchMode } = this.options;
     const sshExecutable = resolveSshExecutable();
-    const args = buildSshTmuxKillSessionArgs({ host, tmuxName, sshBatchMode });
+    const args = buildSshTmuxKillSessionArgs({ host, tmuxName, sshBatchMode, ...(this.options.telemetry ? { killAppServer: true } : {}) });
     const child = spawnProcess(sshExecutable, args, {
       cwd: process.cwd(),
       env: {
@@ -329,6 +391,93 @@ export class SshTmuxCodexProcess implements TerminalProcess {
       });
     });
   }
+}
+
+export async function verifyRemoteCodexTelemetry(host: HostConfig, sshBatchMode: boolean): Promise<string> {
+  const codex = parseAgentCommand(host.codexCommand, "codex")[0];
+  if (!codex) throw new Error("Remote Codex executable is missing.");
+  const command = `${shellQuote(codex)} --version && ${shellQuote(codex)} --help && ${shellQuote(codex)} app-server --help`;
+  const args = [...buildSshBaseArgs({ allocateTty: false, sshBatchMode }), ...buildSshTargetArgs(host), command];
+  return new Promise<string>((resolve, reject) => {
+    const child = spawnProcess(resolveSshExecutable(), args, { stdio: ["ignore", "pipe", "pipe"], env: sshProcessEnv() });
+    let output = "";
+    child.stdout?.on("data", (chunk: Buffer) => { output = (output + chunk.toString()).slice(-32_000); });
+    child.stderr?.on("data", (chunk: Buffer) => { output = (output + chunk.toString()).slice(-32_000); });
+    const timeout = setTimeout(() => child.kill(), 15_000);
+    child.once("error", () => { clearTimeout(timeout); reject(new Error("Remote Codex capability check could not start.")); });
+    child.once("exit", (code) => {
+      clearTimeout(timeout);
+      if (code === 0 && /--remote\s/.test(output) && /--listen\s/.test(output)) resolve(output.match(/codex-cli\s+[0-9][^\s]*/)?.[0] ?? "Codex version unavailable");
+      else reject(new Error("Remote Codex does not advertise App Server and remote TUI support, or SSH is unavailable."));
+    });
+  });
+}
+
+export async function verifyRemoteForwarding(host: HostConfig, sshBatchMode: boolean): Promise<void> {
+  const localPort = await allocateLoopbackPort();
+  const args = [
+    ...buildSshBaseArgs({ allocateTty: false, sshBatchMode }),
+    "-o", "ExitOnForwardFailure=yes",
+    "-L", `127.0.0.1:${localPort}:127.0.0.1:9`,
+    "-R", "127.0.0.1:0:127.0.0.1:9",
+    ...buildSshTargetArgs(host), "true"
+  ];
+  await new Promise<void>((resolve, reject) => {
+    const child = spawnProcess(resolveSshExecutable(), args, { stdio: ["ignore", "ignore", "ignore"], env: sshProcessEnv() });
+    const timeout = setTimeout(() => child.kill(), 15_000);
+    child.once("error", () => { clearTimeout(timeout); reject(new Error("SSH forwarding check could not start.")); });
+    child.once("exit", (code) => { clearTimeout(timeout); if (code === 0) resolve(); else reject(new Error("SSH local or remote loopback forwarding unavailable.")); });
+  });
+}
+
+async function startRemoteAppServer(host: HostConfig, tmuxName: string, sshBatchMode: boolean, port: number): Promise<void> {
+  const command = buildRemoteAppServerStartCommand(host.codexCommand, tmuxName, port);
+  const args = [...buildSshBaseArgs({ allocateTty: false, sshBatchMode }), ...buildSshTargetArgs(host), command];
+  await new Promise<void>((resolve, reject) => {
+    const child = spawnProcess(resolveSshExecutable(), args, { stdio: ["ignore", "ignore", "ignore"], env: sshProcessEnv() });
+    const timeout = setTimeout(() => child.kill(), 15_000);
+    child.once("error", () => { clearTimeout(timeout); reject(new Error("Could not launch remote App Server.")); });
+    child.once("exit", (code) => { clearTimeout(timeout); if (code === 0) resolve(); else reject(new Error("Remote App Server tmux launch failed.")); });
+  });
+}
+
+export function buildRemoteAppServerStartCommand(codexCommand: string, tmuxName: string, port: number): string {
+  assertTelemetryPort(port);
+  const serverName = sanitizeTmuxName(`${tmuxName}-appserver`);
+  const codex = parseAgentCommand(codexCommand, "codex")[0];
+  if (!codex) throw new Error("Remote Codex executable is missing.");
+  return `tmux has-session -t ${shellQuote(serverName)} 2>/dev/null || tmux new-session -d -s ${shellQuote(serverName)} ${shellQuote(`${shellQuote(codex)} app-server --listen ${shellQuote(`ws://127.0.0.1:${port}`)}`)}`;
+}
+
+async function stopRemoteAppServer(host: HostConfig, tmuxName: string, sshBatchMode: boolean): Promise<void> {
+  const serverName = sanitizeTmuxName(`${tmuxName}-appserver`);
+  const args = [...buildSshBaseArgs({ allocateTty: false, sshBatchMode }), ...buildSshTargetArgs(host), `tmux kill-session -t ${shellQuote(serverName)}`];
+  await new Promise<void>((resolve) => {
+    const child = spawnProcess(resolveSshExecutable(), args, { stdio: ["ignore", "ignore", "ignore"], env: sshProcessEnv() });
+    const timeout = setTimeout(() => { child.kill(); resolve(); }, 10_000);
+    child.once("error", () => { clearTimeout(timeout); resolve(); });
+    child.once("exit", () => { clearTimeout(timeout); resolve(); });
+  });
+}
+
+async function startCollectorTunnel(host: HostConfig, sshBatchMode: boolean, localPort: number, remotePort: number): Promise<ChildProcess> {
+  const args = [...buildSshBaseArgs({ allocateTty: false, sshBatchMode }), "-o", "ExitOnForwardFailure=yes", "-N", "-L", `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`, ...buildSshTargetArgs(host)];
+  const child = spawnProcess(resolveSshExecutable(), args, { stdio: ["ignore", "ignore", "ignore"], env: sshProcessEnv() });
+  let failed = false;
+  child.once("error", () => { failed = true; });
+  child.once("exit", () => { failed = true; });
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && !failed) {
+    const ready = await new Promise<boolean>((resolve) => {
+      const socket = createConnection({ host: "127.0.0.1", port: localPort });
+      socket.once("connect", () => { socket.end(); resolve(true); });
+      socket.once("error", () => resolve(false));
+    });
+    if (ready) return child;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  child.kill();
+  throw new Error("SSH collector tunnel did not become ready.");
 }
 
 class PipedSshTerminalProcess implements RuntimeTerminalProcess {
@@ -416,23 +565,29 @@ class PipedSshTerminalProcess implements RuntimeTerminalProcess {
 export function buildSshTmuxCodexArgs(options: SshTmuxArgsOptions): string[] {
   const remoteCommand = options.mode === "attach-existing"
     ? buildRemoteTmuxAttachCommand(options.tmuxName)
-    : buildRemoteTmuxCodexCommand(options.cwd, options.tmuxName, options.host.codexCommand, options.resume ?? options.resumeArg, options.codexTui, options.remoteTelemetry?.remotePort);
+    : buildRemoteTmuxCodexCommand(options.cwd, options.tmuxName, options.host.codexCommand, options.resume ?? options.resumeArg, options.host.adapter === "ssh-tmux-codex" ? options.codexTui : undefined, options.remoteTelemetry?.remotePort, options.remoteTelemetry?.remoteAppServerPort, options.host.adapter === "ssh-tmux-claude" ? "claude" : "codex", options.claudeSessionId);
   const args = buildSshBaseArgs({ allocateTty: true, sshBatchMode: options.sshBatchMode });
-  if (options.remoteTelemetry) {
-    const { remotePort, localProxyPort } = options.remoteTelemetry;
-    assertTelemetryPort(remotePort);
-    assertTelemetryPort(localProxyPort);
+  if (options.remoteTelemetry && !options.remoteTelemetry.direct) {
+    const { remotePort, localProxyPort, localForwardPort, remoteAppServerPort } = options.remoteTelemetry;
+    assertTelemetryPort(remotePort as number);
+    assertTelemetryPort(localProxyPort as number);
+    assertTelemetryPort(localForwardPort);
+    assertTelemetryPort(remoteAppServerPort);
     // The remote listener is loopback-only. It forwards to Promptopus's local
     // loopback proxy; neither the tunnel nor the App Server is public.
     args.push("-o", "ExitOnForwardFailure=yes", "-R", `127.0.0.1:${remotePort}:127.0.0.1:${localProxyPort}`);
+    args.push("-L", `127.0.0.1:${localForwardPort}:127.0.0.1:${remoteAppServerPort}`);
   }
   args.push(...buildSshTargetArgs(options.host), remoteCommand);
   return args;
 }
 
-export function buildSshTmuxKillSessionArgs(options: Pick<SshTmuxArgsOptions, "host" | "tmuxName" | "sshBatchMode">): string[] {
+export function buildSshTmuxKillSessionArgs(options: Pick<SshTmuxArgsOptions, "host" | "tmuxName" | "sshBatchMode"> & { killAppServer?: boolean }): string[] {
   const args = buildSshBaseArgs({ allocateTty: false, sshBatchMode: options.sshBatchMode });
-  args.push(...buildSshTargetArgs(options.host), buildRemoteTmuxKillCommand(options.tmuxName));
+  const command = options.killAppServer
+    ? `tmux kill-session -t ${shellQuote(sanitizeTmuxName(options.tmuxName))}; tmux kill-session -t ${shellQuote(sanitizeTmuxName(`${options.tmuxName}-appserver`))}`
+    : buildRemoteTmuxKillCommand(options.tmuxName);
+  args.push(...buildSshTargetArgs(options.host), command);
   return args;
 }
 
@@ -552,27 +707,43 @@ export function buildRemoteTmuxHasSessionCommand(tmuxName: string): string {
   return `exec tmux has-session -t ${shellQuote(safeTmuxName)}`;
 }
 
-export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codexCommand: string, resume?: CodexResumeLaunchInput, codexTui?: CodexTuiLaunchConfig, remoteTelemetryPort?: number): string {
+export function buildRemoteTmuxCodexCommand(cwd: string, tmuxName: string, codexCommand: string, resume?: CodexResumeLaunchInput, codexTui?: CodexTuiLaunchConfig, remoteTelemetryPort?: number, remoteAppServerPort?: number, cli: SupportedCli = "codex", claudeSessionId?: string): string {
   // Remote command is interpreted by the remote user's login shell. Keep all variable
   // parts quoted and never accept this command shape directly from the browser.
   const normalizedCwd = normalizeRemotePath(cwd);
   const safeTmuxName = sanitizeTmuxName(tmuxName);
-  const codexArgv = applyCodexTuiLaunchOverrides(parseCodexCommand(codexCommand), codexTui);
-  if (remoteTelemetryPort !== undefined) {
-    assertTelemetryPort(remoteTelemetryPort);
-    codexArgv.push("--remote", `ws://127.0.0.1:${remoteTelemetryPort}`);
-  }
+  const codexArgv = cli === "codex"
+    ? applyCodexTuiLaunchOverrides(parseAgentCommand(codexCommand, cli), codexTui)
+    : parseAgentCommand(codexCommand, cli);
+  if (remoteTelemetryPort !== undefined) assertTelemetryPort(remoteTelemetryPort);
+  if (remoteAppServerPort !== undefined) assertTelemetryPort(remoteAppServerPort);
+  if (cli === "codex" && (remoteTelemetryPort !== undefined || remoteAppServerPort !== undefined)) codexArgv.push("--remote", `ws://127.0.0.1:${remoteTelemetryPort ?? remoteAppServerPort}`);
   const resumeLaunch = normalizeResumeLaunch(resume);
-  if (resumeLaunch?.strategy === "session-id") {
+  if (cli === "codex" && resumeLaunch?.strategy === "session-id") {
     const parsed = parseSafeResumeArg(resumeLaunch.resumeArg);
     if (!parsed) throw new Error("Unsafe Codex resume arg");
     codexArgv.push("resume", parsed.resumeArg);
-  } else if (resumeLaunch?.strategy === "last-in-cwd") {
+  } else if (cli === "codex" && resumeLaunch?.strategy === "last-in-cwd") {
     codexArgv.push("resume", "--last");
+  }
+  if (cli === "claude") {
+    if (resumeLaunch?.strategy === "session-id") codexArgv.push("--resume", assertClaudeSessionId(resumeLaunch.resumeArg));
+    else if (claudeSessionId) codexArgv.push("--session-id", assertClaudeSessionId(claudeSessionId));
   }
   const quotedCodexArgv = codexArgv.map((part) => shellQuote(part)).join(" ");
   const inner = `cd ${shellQuote(normalizedCwd)} && exec ${quotedCodexArgv}`;
+  if (remoteTelemetryPort !== undefined && remoteAppServerPort !== undefined) {
+    assertTelemetryPort(remoteAppServerPort);
+    const serverName = sanitizeTmuxName(`${safeTmuxName}-appserver`);
+    const appServerCommand = `${shellQuote(codexArgv[0] ?? "codex")} app-server --listen ${shellQuote(`ws://127.0.0.1:${remoteAppServerPort}`)}`;
+    return `tmux has-session -t ${shellQuote(serverName)} 2>/dev/null || tmux new-session -d -s ${shellQuote(serverName)} ${shellQuote(appServerCommand)}; tmux new-session -A -s ${shellQuote(safeTmuxName)} ${shellQuote(inner)}`;
+  }
   return `tmux new-session -A -s ${shellQuote(safeTmuxName)} ${shellQuote(inner)}`;
+}
+
+function assertClaudeSessionId(value: string): string {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) throw new Error("Unsafe Claude session id");
+  return value.toLowerCase();
 }
 
 /** A session-stable high port keeps the reverse tunnel isolated per tmux session. */
@@ -580,6 +751,10 @@ export function remoteTelemetryPort(sessionId: string): number {
   if (!/^[A-Za-z0-9_-]{8,128}$/.test(sessionId)) throw new Error("Unsafe telemetry session id");
   const offset = createHash("sha256").update(sessionId).digest().readUInt16BE(0) % 10_000;
   return 42_000 + offset;
+}
+
+export function remoteAppServerPort(sessionId: string): number {
+  return remoteTelemetryPort(sessionId) + 10_000;
 }
 
 function loopbackPort(endpoint: string): number {

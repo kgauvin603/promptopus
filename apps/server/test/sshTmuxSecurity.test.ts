@@ -7,6 +7,7 @@ import type { HostConfig } from "../src/config/hostRegistry.js";
 import { resolveCodexCommand, resolveLocalExecutable } from "../src/config/localCommands.js";
 import {
   buildRemoteTmuxAttachCommand,
+  buildRemoteAppServerStartCommand,
   buildRemoteTmuxCodexCommand,
   buildRemoteTmuxSendKeysCommand,
   buildRemoteTmuxKillCommand,
@@ -333,12 +334,29 @@ test("SSH telemetry uses a loopback-only reverse forward and launches Codex with
     tmuxName: "codex-mux-devbox-test",
     sshBatchMode: true,
     mode: "create-or-attach",
-    remoteTelemetry: { remotePort, localProxyPort: 43101 }
+    remoteTelemetry: { remotePort, localProxyPort: 43101, localForwardPort: 43102, remoteAppServerPort: remotePort + 10_000 }
   });
   assert.equal(args.includes("ExitOnForwardFailure=yes"), true);
   assert.equal(args.includes(`127.0.0.1:${remotePort}:127.0.0.1:43101`), true);
+  assert.equal(args.includes(`127.0.0.1:43102:127.0.0.1:${remotePort + 10_000}`), true);
+  assert.equal((args.at(-1) ?? "").includes(`app-server`), true);
   assert.equal((args.at(-1) ?? "").includes("--remote"), true);
   assert.equal((args.at(-1) ?? "").includes(`ws://127.0.0.1:${remotePort}`), true);
+});
+
+test("direct SSH telemetry launches TUI against the remote loopback App Server", () => {
+  const host: HostConfig = {
+    id: "devbox", label: "Dev Box", sshAlias: "devbox", defaultCwd: "/home/you/projects/app",
+    allowedCwds: ["/home/you/projects"], codexCommand: "codex", enabled: true, adapter: "ssh-tmux-codex"
+  };
+  const args = buildSshTmuxCodexArgs({ host, cwd: host.defaultCwd, tmuxName: "codex-mux-direct", sshBatchMode: true, mode: "create-or-attach", remoteTelemetry: { localForwardPort: 43001, remoteAppServerPort: 53001, direct: true } });
+  assert.equal(args.includes("-R"), false);
+  assert.equal(args.includes("-L"), false);
+  assert.match(args.at(-1) ?? "", /--remote.*ws:\/\/127\.0\.0\.1:53001/);
+  const server = buildRemoteAppServerStartCommand("codex", "codex-mux-direct", 53001);
+  assert.match(server, /app-server --listen/);
+  assert.match(server, /127\.0\.0\.1:53001/);
+  assert.doesNotMatch(server, /0\.0\.0\.0/);
 });
 
 test("structured ssh args use server-resolved identity key argv", () => {
