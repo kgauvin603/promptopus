@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type { AdapterKind, HostDiagnosticCheck, HostDiagnosticResult, HostSummary, LocalProjectSummary, SshKeySummary } from "@promptopus/shared/protocol";
 import { deleteHost, saveHost, testHost, type HostFormPayload } from "../api/client.js";
 
@@ -62,6 +62,7 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [diagnostics, setDiagnostics] = useState<DiagnosticViewState | null>(null);
+  const idInputRef = useRef<HTMLInputElement>(null);
   const enabledKeys = useMemo(() => sshKeys.filter((key) => key.enabled), [sshKeys]);
 
   useEffect(() => {
@@ -102,6 +103,14 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
     setMessage("");
     setError("");
     setForm({ ...emptyForm, identityKeyId: enabledKeys[0]?.id ?? "" });
+  };
+
+  const startNewHost = () => {
+    reset();
+    setMessage("New host form ready. Choose Local Mac project or an SSH connection, then enter its details.");
+    requestAnimationFrame(() => {
+      idInputRef.current?.focus();
+    });
   };
 
   const useLocalProject = async (project: LocalProjectSummary) => {
@@ -224,7 +233,7 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
           <h2 id="saved-hosts-heading">Saved Hosts</h2>
           <p>Create SSH hosts or local Mac project targets once, then launch sessions by target ID.</p>
         </div>
-        <button type="button" onClick={reset}>New host</button>
+        <button type="button" onClick={startNewHost}>New host</button>
       </div>
 
       <div className="resource-list">
@@ -250,7 +259,7 @@ export function SavedHostsPanel({ token, hosts, sshKeys, localProjects, setupLoa
       <form className="management-form" onSubmit={submit}>
         <label>
           ID
-          <input value={form.id} onChange={(event) => setField("id", event.target.value)} required disabled={Boolean(form.existingId)} placeholder="oci-codex-host" />
+          <input ref={idInputRef} value={form.id} onChange={(event) => setField("id", event.target.value)} required disabled={Boolean(form.existingId)} placeholder="oci-codex-host" />
         </label>
         <label>
           Label
